@@ -26,6 +26,7 @@ import com.aidj.ytm.playback.AiDjMediaLibraryService
 import com.aidj.ytm.playback.AiDjOrchestrator
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,8 +34,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+) {
+    val fraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
 
 data class CompanionAuxState(
     val isServiceConnected: Boolean = false,
@@ -53,7 +63,7 @@ class MainViewModel @Inject constructor(
     private val ytmClient: YouTubeMusicClient,
     private val geminiDirector: GeminiDirectorClient,
     private val orchestrator: AiDjOrchestrator,
-    private val savedStationDao: SavedStationDao,
+    savedStationDao: SavedStationDao,
 ) : ViewModel() {
 
     val hasGeminiKey: StateFlow<Boolean> = credentialsStore.hasGeminiApiKey
@@ -73,11 +83,29 @@ class MainViewModel @Inject constructor(
     private val _auxState = MutableStateFlow(CompanionAuxState())
     val auxState: StateFlow<CompanionAuxState> = _auxState.asStateFlow()
 
+    private val _playbackProgress = MutableStateFlow(PlaybackProgress())
+    val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
+
     private var mediaController: MediaController? = null
 
     init {
         connectToPlaybackService()
+        startProgressPolling()
         refreshUserPlaylists()
+    }
+
+    private fun startProgressPolling() {
+        viewModelScope.launch {
+            while (isActive) {
+                val c = mediaController
+                if (c != null) {
+                    val duration = c.duration.takeIf { it > 0L } ?: 0L
+                    val position = c.currentPosition.coerceAtLeast(0L)
+                    _playbackProgress.value = PlaybackProgress(positionMs = position, durationMs = duration)
+                }
+                delay(500L)
+            }
+        }
     }
 
     private fun connectToPlaybackService() {
@@ -149,6 +177,13 @@ class MainViewModel @Inject constructor(
 
     fun skipNext() {
         mediaController?.seekToNext()
+    }
+
+    fun seekTo(positionMs: Long) {
+        val controller = mediaController ?: return
+        val clamped = positionMs.coerceAtLeast(0L)
+        controller.seekTo(clamped)
+        _playbackProgress.update { it.copy(positionMs = clamped) }
     }
 
     // --- YTM & Gemini Account / Settings ---
@@ -263,6 +298,5 @@ class MainViewModel @Inject constructor(
     override fun onCleared() {
         mediaController?.release()
         mediaController = null
-        super.onCleared()
     }
 }

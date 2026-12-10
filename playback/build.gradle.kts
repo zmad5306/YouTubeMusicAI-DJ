@@ -13,7 +13,7 @@ android {
     }
 
     defaultConfig {
-        minSdk = 26
+        minSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -22,9 +22,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_21
     }
 
-    kotlin {
-        jvmToolchain(21)
-    }
+}
+
+kotlin {
+    jvmToolchain(21)
 }
 
 dependencies {
@@ -38,6 +39,7 @@ dependencies {
     api(libs.media3.exoplayer)
     api(libs.media3.session)
     api(libs.media3.common)
+    implementation(libs.androidx.core.ktx)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.okhttp)
 

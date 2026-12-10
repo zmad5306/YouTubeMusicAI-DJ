@@ -10,7 +10,6 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
-import android.os.Build
 import androidx.core.content.ContextCompat
 import com.aidj.ytm.core.model.MicSourcePreference
 import com.aidj.ytm.data.gemini.PcmToWav
@@ -27,7 +26,20 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 
 sealed interface VoiceCaptureResult {
-    data class Success(val wavBytes: ByteArray, val durationMs: Long) : VoiceCaptureResult
+    data class Success(val wavBytes: ByteArray, val durationMs: Long) : VoiceCaptureResult {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            return other is Success &&
+                durationMs == other.durationMs &&
+                wavBytes.contentEquals(other.wavBytes)
+        }
+
+        override fun hashCode(): Int {
+            var result = wavBytes.contentHashCode()
+            result = 31 * result + durationMs.hashCode()
+            return result
+        }
+    }
     data class PermissionDenied(val message: String) : VoiceCaptureResult
     data class CaptureFailed(val message: String) : VoiceCaptureResult
     data object EmptySpeech : VoiceCaptureResult
@@ -55,11 +67,11 @@ class VoiceCaptureManager @Inject constructor(
         micSource: MicSourcePreference,
         maxDurationMs: Long = MAX_CAPTURE_MS,
     ): VoiceCaptureResult = withContext(Dispatchers.IO) {
-        val hasPerm = ContextCompat.checkSelfPermission(
-            context,
-            Manifest.permission.RECORD_AUDIO,
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasPerm) {
+        if (ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.RECORD_AUDIO,
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
             return@withContext VoiceCaptureResult.PermissionDenied(
                 "Microphone permission is needed for Talk to DJ. Open the phone app to grant it, or say 'Hey Google, play ... on AI DJ'.",
             )
@@ -78,7 +90,7 @@ class VoiceCaptureManager @Inject constructor(
             playToneChime(frequencyHz = 880.0, durationMs = 110)
 
             val preferredInput = resolvePreferredMicDevice(audioManager, micSource)
-            if (preferredInput != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (preferredInput != null) {
                 try {
                     audioManager?.setCommunicationDevice(preferredInput)
                     scoDeviceEnabled = true
@@ -106,7 +118,7 @@ class VoiceCaptureManager @Inject constructor(
                     AudioFormat.ENCODING_PCM_16BIT,
                     minBuf * 2,
                 )
-            } catch (sec: SecurityException) {
+            } catch (_: SecurityException) {
                 return@withContext VoiceCaptureResult.PermissionDenied(
                     "Microphone capture was blocked by system policy. Try saying 'Hey Google, play ... on AI DJ'.",
                 )
@@ -188,7 +200,7 @@ class VoiceCaptureManager @Inject constructor(
                 "Voice capture failed (${e.message ?: "unknown error"}). Try 'Hey Google, play ... on AI DJ'.",
             )
         } finally {
-            if (scoDeviceEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            if (scoDeviceEnabled) {
                 try {
                     audioManager?.clearCommunicationDevice()
                 } catch (_: Exception) {
@@ -211,12 +223,12 @@ class VoiceCaptureManager @Inject constructor(
             MicSourcePreference.BLUETOOTH_SCO ->
                 inputs.firstOrNull {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                 }
             MicSourcePreference.AUTO ->
                 inputs.firstOrNull {
                     it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
-                        (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && it.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                        it.type == AudioDeviceInfo.TYPE_BLE_HEADSET
                 } ?: inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
         }
     }

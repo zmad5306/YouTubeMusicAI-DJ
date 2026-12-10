@@ -25,6 +25,7 @@ class TrackResolverTest {
         override suspend fun getWatchRadioNext(videoId: String, limit: Int): List<Track> = radioTracks
         override suspend fun resolveAudioStream(videoId: String): AudioStreamInfo =
             AudioStreamInfo(videoId, "https://example.invalid/$videoId")
+        override suspend fun isTrackLiked(videoId: String): Boolean? = null
         override suspend fun setLikeStatus(videoId: String, liked: Boolean): Boolean = true
         override suspend fun isAuthenticated(): Boolean = true
     }

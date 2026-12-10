@@ -15,8 +15,8 @@ android {
 
     defaultConfig {
         applicationId = "com.aidj.ytm"
-        minSdk = 26
-        targetSdk = 35
+        minSdk = 35
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1.0"
 
@@ -38,14 +38,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_21
     }
 
-    kotlin {
-        jvmToolchain(21)
-    }
-
     buildFeatures {
         compose = true
         buildConfig = true
     }
+}
+
+kotlin {
+    jvmToolchain(21)
 }
 
 dependencies {

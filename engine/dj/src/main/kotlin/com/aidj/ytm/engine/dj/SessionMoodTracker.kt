@@ -43,7 +43,7 @@ class SessionMoodTracker @Inject constructor() : MoodTracker {
 
     fun scoreOutcome(outcome: TrackOutcome): Double {
         if (outcome.explicitLike) return 1.0
-        if (outcome.endReason == TrackEndReason.REPLAYED || outcome.seekBackCount > 0) return 0.9
+        if (outcome.seekBackCount > 0) return 0.9
 
         return when (outcome.endReason) {
             TrackEndReason.REPLAYED -> 0.9

@@ -118,7 +118,7 @@ class GeminiDirectorClientImpl @Inject constructor(
                 val pct = (outcome.listenRatio * 100).toInt()
                 val likeTag = if (outcome.explicitLike) " [LIKED]" else ""
                 val replayTag = if (outcome.seekBackCount > 0) " [REPLAYEDx${outcome.seekBackCount}]" else ""
-                appendLine("- ${outcome.artist} - ${outcome.title} | listened=${pct}% | end=${outcome.endReason}$likeTag$replayTag")
+                appendLine("- ${outcome.artist} - ${outcome.title} | listened=$pct% | end=${outcome.endReason}$likeTag$replayTag")
             }
         }
 

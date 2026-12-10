@@ -1,8 +1,8 @@
 package com.aidj.ytm.playback
 
 import android.content.Context
-import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
@@ -89,7 +89,7 @@ fun createYtmResolvingDataSourceFactory(
             throw IOException("Failed to resolve YouTube Music audio stream for $videoId", e)
         }
         dataSpec.buildUpon()
-            .setUri(Uri.parse(streamInfo.url))
+            .setUri(streamInfo.url.toUri())
             .setHttpRequestHeaders(streamInfo.requestHeaders)
             .build()
     }

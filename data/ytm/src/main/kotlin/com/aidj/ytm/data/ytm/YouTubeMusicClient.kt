@@ -16,6 +16,7 @@ interface YouTubeMusicClient {
     suspend fun getPlaylistTracks(playlistId: String, limit: Int = 50): List<Track>
     suspend fun getWatchRadioNext(videoId: String, limit: Int = 20): List<Track>
     suspend fun resolveAudioStream(videoId: String): AudioStreamInfo
+    suspend fun isTrackLiked(videoId: String): Boolean?
     suspend fun setLikeStatus(videoId: String, liked: Boolean): Boolean
     suspend fun isAuthenticated(): Boolean
 }

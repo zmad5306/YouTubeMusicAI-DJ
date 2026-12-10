@@ -13,7 +13,7 @@ android {
     }
 
     defaultConfig {
-        minSdk = 26
+        minSdk = 35
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
@@ -22,9 +22,10 @@ android {
         targetCompatibility = JavaVersion.VERSION_21
     }
 
-    kotlin {
-        jvmToolchain(21)
-    }
+}
+
+kotlin {
+    jvmToolchain(21)
 }
 
 dependencies {

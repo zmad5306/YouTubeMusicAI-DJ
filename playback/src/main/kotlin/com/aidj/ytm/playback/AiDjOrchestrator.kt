@@ -66,6 +66,8 @@ data class UpNextEntry(
     val title: String,
     val subtitle: String,
     val isDjBreak: Boolean,
+    val artworkUrl: String? = null,
+    val isExplicit: Boolean = false,
 )
 
 data class AiDjLiveState(
@@ -113,7 +115,7 @@ class AiDjOrchestrator @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true }
 
     private val djArtworkUri: Uri by lazy {
-        Uri.parse("android.resource://${appContext.packageName}/${R.drawable.ic_dj_artwork}")
+        ArtworkContentProvider.cardUri(appContext, ArtworkContentProvider.CARD_DJ_BREAK)
     }
 
     private val _liveState = MutableStateFlow(AiDjLiveState())
@@ -143,9 +145,11 @@ class AiDjOrchestrator @Inject constructor(
     private var trackedLastPlayStartedMs: Long? = null
     private var trackedSeekBacks: Int = 0
     private var trackedExplicitLike: Boolean = false
+    private var trackedIsLikedInYtm: Boolean = false
     private var suppressNextTransitionTelemetry: Boolean = false
 
     private var prefetchJob: Job? = null
+    private var likeStatusLookupJob: Job? = null
 
     init {
         scope.launch {
@@ -165,6 +169,9 @@ class AiDjOrchestrator @Inject constructor(
         onCustomButtonsInvalidated = onButtonsChanged
         onBrowseChildrenChanged = onBrowseChanged
         player.addListener(playerListener)
+        if (trackedVideoId == null && player.currentMediaItem != null) {
+            beginTrackingItem(player.currentMediaItem, player.isPlaying)
+        }
         syncPlayerUiState(player)
     }
 
@@ -297,13 +304,21 @@ class AiDjOrchestrator @Inject constructor(
 
     fun loveCurrentTrack() {
         val videoId = trackedVideoId ?: _liveState.value.nowPlayingVideoId ?: return
+        val alreadyLikedInYtm = trackedIsLikedInYtm
+        likeStatusLookupJob?.cancel()
+        likeStatusLookupJob = null
         trackedExplicitLike = true
         _liveState.update {
             it.copy(
                 isCurrentTrackLoved = true,
-                statusBanner = "Locked in — staying on this vibe!",
+                statusBanner = if (alreadyLikedInYtm) {
+                    "Locked in — staying on this vibe! (Already liked in YouTube Music)"
+                } else {
+                    "Locked in — staying on this vibe!"
+                },
             )
         }
+        onCustomButtonsInvalidated?.invoke()
 
         scope.launch {
             val outcome = TrackOutcome(
@@ -327,10 +342,15 @@ class AiDjOrchestrator @Inject constructor(
             persistOutcome(outcome, eval.rollingScore)
 
             val settings = settingsRepository.currentSettings()
-            if (settings.syncLikesToYtm) {
+            if (settings.syncLikesToYtm && !alreadyLikedInYtm) {
                 val synced = runCatching { ytmClient.setLikeStatus(videoId, liked = true) }
                     .getOrDefault(false)
                 if (synced) {
+                    withContext(Dispatchers.Main) {
+                        if (trackedVideoId == videoId) {
+                            trackedIsLikedInYtm = true
+                        }
+                    }
                     _liveState.update {
                         it.copy(statusBanner = "Loved! Synced Thumbs-Up to YouTube Music & locked vibe.")
                     }
@@ -394,11 +414,13 @@ class AiDjOrchestrator @Inject constructor(
                     statusBanner = "Listening to you...",
                 )
             }
+            onCustomButtonsInvalidated?.invoke()
 
             val settings = settingsRepository.currentSettings()
             val result = voiceCaptureManager.captureVoicePrompt(settings.micSource)
 
             _liveState.update { it.copy(isListeningForVoice = false) }
+            onCustomButtonsInvalidated?.invoke()
 
             when (result) {
                 is VoiceCaptureResult.Success -> {
@@ -465,7 +487,7 @@ class AiDjOrchestrator @Inject constructor(
     fun playSingleTrackImmediately(track: Track) {
         scope.launch {
             playedVideoIds.add(track.videoId)
-            val item = MediaItemMapper.fromTrack(track)
+            val item = MediaItemMapper.fromTrack(track, context = appContext)
             withContext(Dispatchers.Main) {
                 val player = attachedPlayer ?: return@withContext
                 suppressNextTransitionTelemetry = true
@@ -615,9 +637,13 @@ class AiDjOrchestrator @Inject constructor(
             }
 
             val newMediaItems = buildList {
+                val seenTrackIds = mutableSetOf<String>()
                 djMediaItem?.let { add(it) }
                 resolvedTracks.forEach { resolved ->
-                    add(MediaItemMapper.fromTrack(resolved.track, resolved.reason))
+                    val item = MediaItemMapper.fromTrack(resolved.track, resolved.reason, context = appContext)
+                    if (seenTrackIds.add(item.mediaId)) {
+                        add(item)
+                    }
                 }
             }
 
@@ -634,16 +660,33 @@ class AiDjOrchestrator @Inject constructor(
                 } else if (replaceQueue) {
                     // Replace only the unplayed tail after current song
                     val currentIdx = player.currentMediaItemIndex
+                    val currentMediaId = player.currentMediaItem?.mediaId
                     if (currentIdx >= 0 && currentIdx + 1 < player.mediaItemCount) {
                         player.removeMediaItems(currentIdx + 1, player.mediaItemCount)
                     }
-                    player.addMediaItems(newMediaItems)
+                    val filteredItems = newMediaItems.filter { item ->
+                        MediaItemMapper.isDjBreak(item) || item.mediaId != currentMediaId
+                    }
+                    if (filteredItems.isNotEmpty()) {
+                        player.addMediaItems(filteredItems)
+                    }
                     if (!player.isPlaying) {
                         player.prepare()
                         player.play()
                     }
                 } else {
-                    player.addMediaItems(newMediaItems)
+                    val currentIdx = player.currentMediaItemIndex.coerceAtLeast(0)
+                    val existingUpcomingIds = buildSet {
+                        for (i in currentIdx until player.mediaItemCount) {
+                            add(player.getMediaItemAt(i).mediaId)
+                        }
+                    }
+                    val filteredItems = newMediaItems.filter { item ->
+                        MediaItemMapper.isDjBreak(item) || item.mediaId !in existingUpcomingIds
+                    }
+                    if (filteredItems.isNotEmpty()) {
+                        player.addMediaItems(filteredItems)
+                    }
                 }
                 syncPlayerUiState(player)
             }
@@ -895,9 +938,35 @@ class AiDjOrchestrator @Inject constructor(
         trackedArtist = item.mediaMetadata.artist?.toString().orEmpty()
         trackedDurationMs = item.mediaMetadata.extras?.getLong(MediaItemMapper.EXTRA_DURATION_MS, 0L) ?: 0L
         trackedLastPlayStartedMs = if (isPlaying) System.currentTimeMillis() else null
+        refreshCurrentTrackLikeStatus(vid)
+    }
+
+    private fun refreshCurrentTrackLikeStatus(videoId: String) {
+        likeStatusLookupJob?.cancel()
+        likeStatusLookupJob = scope.launch {
+            val likedInYtm = runCatching { ytmClient.isTrackLiked(videoId) }.getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (trackedVideoId != videoId) return@withContext
+                trackedIsLikedInYtm = likedInYtm
+                val isLoved = trackedExplicitLike || trackedIsLikedInYtm
+                val previousLoved = _liveState.value.isCurrentTrackLoved
+                _liveState.update { state ->
+                    if (state.nowPlayingVideoId == videoId && !state.nowPlayingIsDjBreak) {
+                        state.copy(isCurrentTrackLoved = isLoved)
+                    } else {
+                        state
+                    }
+                }
+                if (isLoved != previousLoved) {
+                    onCustomButtonsInvalidated?.invoke()
+                }
+            }
+        }
     }
 
     private fun resetTrackedSong() {
+        likeStatusLookupJob?.cancel()
+        likeStatusLookupJob = null
         trackedVideoId = null
         trackedTitle = ""
         trackedArtist = ""
@@ -906,6 +975,7 @@ class AiDjOrchestrator @Inject constructor(
         trackedLastPlayStartedMs = null
         trackedSeekBacks = 0
         trackedExplicitLike = false
+        trackedIsLikedInYtm = false
     }
 
     private fun maybeScheduleQueuePrefetch(player: Player) {
@@ -942,6 +1012,8 @@ class AiDjOrchestrator @Inject constructor(
                             title = item.mediaMetadata.title?.toString().orEmpty(),
                             subtitle = item.mediaMetadata.artist?.toString().orEmpty(),
                             isDjBreak = MediaItemMapper.isDjBreak(item),
+                            artworkUrl = MediaItemMapper.displayArtworkUriString(item),
+                            isExplicit = MediaItemMapper.isExplicit(item),
                         ),
                     )
                 }
@@ -950,17 +1022,22 @@ class AiDjOrchestrator @Inject constructor(
 
         val isDjBreak = MediaItemMapper.isDjBreak(current)
         val previousUpNext = _liveState.value.upNext
+        val previousLoved = _liveState.value.isCurrentTrackLoved
+        val isLoved = !isDjBreak && (trackedExplicitLike || trackedIsLikedInYtm)
         _liveState.update {
             it.copy(
                 isPlaying = player.isPlaying,
                 nowPlayingTitle = current?.mediaMetadata?.title?.toString(),
                 nowPlayingArtist = current?.mediaMetadata?.artist?.toString(),
-                nowPlayingArtworkUrl = current?.mediaMetadata?.artworkUri?.toString(),
+                nowPlayingArtworkUrl = MediaItemMapper.displayArtworkUriString(current),
                 nowPlayingIsDjBreak = isDjBreak,
                 nowPlayingVideoId = MediaItemMapper.videoId(current),
-                isCurrentTrackLoved = trackedExplicitLike,
+                isCurrentTrackLoved = isLoved,
                 upNext = upNextList,
             )
+        }
+        if (isLoved != previousLoved) {
+            onCustomButtonsInvalidated?.invoke()
         }
         if (upNextList != previousUpNext) {
             onBrowseChildrenChanged?.invoke(AiDjMediaLibraryService.TAB_UP_NEXT, upNextList.size)
