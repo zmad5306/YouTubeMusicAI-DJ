@@ -279,8 +279,7 @@ object YtmVisualCatalog {
         icon = Icons.Default.Favorite,
     )
 
-    fun ambientAccentForMood(mood: SessionMoodState, isListening: Boolean): Color = when {
-        isListening -> YtmColors.Crimson
+    fun ambientAccentForMood(mood: SessionMoodState): Color = when {
         mood == SessionMoodState.LOCKED_IN -> Color(0xFF990A2E)
         mood == SessionMoodState.PIVOTING -> Color(0xFF6B188A)
         mood == SessionMoodState.VOICE_STEERED -> Color(0xFF0E4A6B)

@@ -60,7 +60,6 @@ import com.aidj.ytm.core.datastore.YtmCredentials
 import com.aidj.ytm.core.model.AppSettings
 import com.aidj.ytm.core.model.DjPersonaPreset
 import com.aidj.ytm.core.model.DjTalkFrequency
-import com.aidj.ytm.core.model.MicSourcePreference
 import com.aidj.ytm.ui.CompanionAuxState
 import com.aidj.ytm.ui.components.YtmInlineNavButton
 import com.aidj.ytm.ui.theme.YtmAiDjTheme
@@ -79,7 +78,6 @@ fun SetupScreen(
     onSelectPersona: (DjPersonaPreset) -> Unit,
     onSelectTalkFrequency: (DjTalkFrequency) -> Unit,
     onSetSyncLikesToYtm: (Boolean) -> Unit,
-    onSetMicSource: (MicSourcePreference) -> Unit,
     onUpdateModels: (String, String) -> Unit,
     modifier: Modifier = Modifier,
     onBack: (() -> Unit)? = null,
@@ -93,7 +91,7 @@ fun SetupScreen(
     }
 
     val permLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestMultiplePermissions(),
+        contract = ActivityResultContracts.RequestPermission(),
     ) {}
 
     val ytmSignedIn = ytmCreds?.isSignedIn == true
@@ -176,21 +174,14 @@ fun SetupScreen(
             statusActive = true,
         ) {
             Text(
-                text = "Grant microphone & notification permissions for Talk-to-DJ steering in the car. " +
+                text = "With AI DJ selected in Android Auto, try \"Hey Google, play blues.\" " +
                     "For sideloaded builds, open Android Auto Settings → tap Version 10× → Developer Settings → enable Unknown sources.",
                 style = MaterialTheme.typography.bodySmall,
                 color = YtmColors.TextSecondary,
             )
             YtmPrimaryButton(
-                text = "Grant Mic & Notification Permissions",
-                onClick = {
-                    permLauncher.launch(
-                        arrayOf(
-                            Manifest.permission.RECORD_AUDIO,
-                            Manifest.permission.POST_NOTIFICATIONS,
-                        ),
-                    )
-                },
+                text = "Enable Playback Notifications",
+                onClick = { permLauncher.launch(Manifest.permission.POST_NOTIFICATIONS) },
             )
         }
     }
@@ -276,26 +267,6 @@ fun SetupScreen(
                         uncheckedBorderColor = YtmColors.HairlineStrong,
                     ),
                 )
-            }
-
-            HorizontalDivider(color = YtmColors.Hairline)
-
-            Text(
-                text = "MICROPHONE SOURCE",
-                style = MaterialTheme.typography.labelSmall,
-                color = YtmColors.TextSecondary,
-            )
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                MicSourcePreference.entries.forEach { mic ->
-                    YtmSelectPill(
-                        label = mic.displayName,
-                        selected = settings.micSource == mic,
-                        onClick = { onSetMicSource(mic) },
-                    )
-                }
             }
         }
 
@@ -588,7 +559,6 @@ private fun SetupScreenPreview() {
             onSelectPersona = {},
             onSelectTalkFrequency = {},
             onSetSyncLikesToYtm = {},
-            onSetMicSource = {},
             onUpdateModels = { _, _ -> },
         )
     }

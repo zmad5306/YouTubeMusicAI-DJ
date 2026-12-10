@@ -20,7 +20,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.util.Base64
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
@@ -140,10 +139,6 @@ class GeminiDirectorClientImpl @Inject constructor(
             appendLine("USER_STEERING_REQUEST: \"$prompt\"")
         }
 
-        if (request.audioSteeringBytes != null) {
-            appendLine("USER_VOICE_AUDIO_ATTACHED: Listen carefully to the attached voice request from the driver, respond naturally in djLine, set replaceCurrentTrack=true if they want an immediate change (or false if they said 'after this song'), and pick matching tracks.")
-        }
-
         appendLine()
         appendLine(directiveInstructions(request.directive))
         appendLine("Return 8 to 10 real, well-known studio tracks available on YouTube Music (avoid karaoke, 1-hour loops, or remixes unless asked). Never repeat recently played tracks or cooldown artists.")
@@ -165,19 +160,6 @@ class GeminiDirectorClientImpl @Inject constructor(
     private fun buildGenerateRequestPayload(request: DirectorRequest): JsonObject {
         val parts = buildJsonArray {
             add(buildJsonObject { put("text", buildPromptText(request)) })
-            request.audioSteeringBytes?.let { bytes ->
-                add(
-                    buildJsonObject {
-                        put(
-                            "inlineData",
-                            buildJsonObject {
-                                put("mimeType", request.audioMimeType)
-                                put("data", Base64.getEncoder().encodeToString(bytes))
-                            },
-                        )
-                    },
-                )
-            }
         }
 
         val temperature = when (request.directive) {

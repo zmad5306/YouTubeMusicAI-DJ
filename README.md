@@ -7,7 +7,7 @@ A standalone native **Android & Android Auto** media application (Kotlin + Jetpa
 - **YouTube Music Integration**: Uses `InnerTubeX` behind a swappable `YouTubeMusicClient` interface with encrypted in-app WebView login for Liked Songs, Listening History, Playlists, and Premium audio.
 - **Gemini AI Director + Spoken DJ**: Structured JSON music curation (`gemini-3.8-flash`) paired with expressive spoken radio transitions (`gemini-3.8-flash-lite-tts` with on-device Android TTS fallback).
 - **Adaptive Skip & Jamming Brain**: Real-time `SessionMoodTracker` stays locked in when you're jamming out and automatically pivots musical direction when you skip multiple tracks.
-- **Dual Voice Steering**: On-screen **Talk to DJ** button (direct multimodal audio to Gemini) + native **Google Assistant** (`"Hey Google, play [vibe] on AI DJ"`).
+- **Voice Playback**: The app is installed as **AI DJ**. With AI DJ selected in Android Auto, say “Hey Google, play blues.” AI DJ handles Android's media search requests without listening to your microphone. Whether Gemini on the phone routes a request to AI DJ depends on Google's supported media providers.
 
 ## Module Structure
 - `:app` — Android entry point, Jetpack Compose UI, Hilt wiring, Android Auto manifest
@@ -17,7 +17,7 @@ A standalone native **Android & Android Auto** media application (Kotlin + Jetpa
 - `:data:ytm` — Swappable `YouTubeMusicClient` interface, `InnerTubeX` adapter, and track grounding resolver
 - `:data:gemini` — Gemini Director structured-output client and Gemini TTS synthesizer
 - `:engine:dj` — Pure-Kotlin `SessionMoodTracker`, `QueueCoordinator`, and `DjScriptScheduler`
-- `:playback` — Media3 `MediaLibraryService`, lazy `ResolvingDataSource` for YTM streams, Android Auto browse tree & voice capture
+- `:playback` — Media3 `MediaLibraryService`, lazy `ResolvingDataSource` for YTM streams, Android Auto browse tree & media-session voice search
 
 ## Building Locally
 Requires JDK 21 and Android SDK (API 35/36).

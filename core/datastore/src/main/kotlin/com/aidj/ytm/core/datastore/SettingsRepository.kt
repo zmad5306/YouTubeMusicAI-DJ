@@ -10,7 +10,6 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.aidj.ytm.core.model.AppSettings
 import com.aidj.ytm.core.model.DjPersonaPreset
 import com.aidj.ytm.core.model.DjTalkFrequency
-import com.aidj.ytm.core.model.MicSourcePreference
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -39,9 +38,6 @@ class SettingsRepository @Inject constructor(
         val talkFreq = prefs[KEY_TALK_FREQUENCY]
             ?.let { runCatching { DjTalkFrequency.valueOf(it) }.getOrNull() }
             ?: DjTalkFrequency.BALANCED
-        val micSource = prefs[KEY_MIC_SOURCE]
-            ?.let { runCatching { MicSourcePreference.valueOf(it) }.getOrNull() }
-            ?: MicSourcePreference.AUTO
 
         AppSettings(
             geminiDirectorModel = prefs[KEY_DIRECTOR_MODEL] ?: AppSettings.DEFAULT_DIRECTOR_MODEL,
@@ -50,7 +46,6 @@ class SettingsRepository @Inject constructor(
             djTalkFrequency = talkFreq,
             djVoiceEnabled = prefs[KEY_DJ_VOICE_ENABLED] ?: true,
             syncLikesToYtm = prefs[KEY_SYNC_LIKES_TO_YTM] ?: true,
-            micSource = micSource,
             ttsVoiceName = prefs[KEY_TTS_VOICE_NAME] ?: persona.defaultVoice,
         )
     }
@@ -84,10 +79,6 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { it[KEY_SYNC_LIKES_TO_YTM] = enabled }
     }
 
-    suspend fun setMicSource(preference: MicSourcePreference) {
-        dataStore.edit { it[KEY_MIC_SOURCE] = preference.name }
-    }
-
     suspend fun setTtsVoiceName(voiceName: String) {
         dataStore.edit { it[KEY_TTS_VOICE_NAME] = voiceName.trim() }
     }
@@ -99,7 +90,6 @@ class SettingsRepository @Inject constructor(
         val KEY_TALK_FREQUENCY = stringPreferencesKey("dj_talk_frequency")
         val KEY_DJ_VOICE_ENABLED = booleanPreferencesKey("dj_voice_enabled")
         val KEY_SYNC_LIKES_TO_YTM = booleanPreferencesKey("sync_likes_to_ytm")
-        val KEY_MIC_SOURCE = stringPreferencesKey("mic_source_preference")
         val KEY_TTS_VOICE_NAME = stringPreferencesKey("tts_voice_name")
     }
 }

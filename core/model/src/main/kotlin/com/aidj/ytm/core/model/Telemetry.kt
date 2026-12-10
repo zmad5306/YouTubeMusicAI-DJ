@@ -75,7 +75,6 @@ data class AppSettings(
     val djTalkFrequency: DjTalkFrequency = DjTalkFrequency.BALANCED,
     val djVoiceEnabled: Boolean = true,
     val syncLikesToYtm: Boolean = true,
-    val micSource: MicSourcePreference = MicSourcePreference.AUTO,
     val ttsVoiceName: String = DjPersonaPreset.LATE_NIGHT_FM.defaultVoice,
 ) {
     companion object {

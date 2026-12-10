@@ -314,8 +314,8 @@ fun YtmMiniPlayer(
 
             IconButton(onClick = onTogglePlayPause, modifier = Modifier.size(40.dp)) {
                 Icon(
-                    imageVector = if (live.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                    contentDescription = if (live.isPlaying) "Pause" else "Play",
+                    imageVector = if (live.isPlaybackRequested) Icons.Default.Pause else Icons.Default.PlayArrow,
+                    contentDescription = if (live.isPlaybackRequested) "Pause" else "Play",
                     tint = Color.White,
                     modifier = Modifier.size(26.dp),
                 )

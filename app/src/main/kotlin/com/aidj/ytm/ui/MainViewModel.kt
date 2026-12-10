@@ -14,7 +14,6 @@ import com.aidj.ytm.core.datastore.YtmCredentials
 import com.aidj.ytm.core.model.AppSettings
 import com.aidj.ytm.core.model.DjPersonaPreset
 import com.aidj.ytm.core.model.DjTalkFrequency
-import com.aidj.ytm.core.model.MicSourcePreference
 import com.aidj.ytm.core.model.QuickVibePivot
 import com.aidj.ytm.core.model.StationPreset
 import com.aidj.ytm.core.model.Track
@@ -87,6 +86,7 @@ class MainViewModel @Inject constructor(
     val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
 
     private var mediaController: MediaController? = null
+    private var pendingPlaybackSearch: String? = null
 
     init {
         connectToPlaybackService()
@@ -119,6 +119,8 @@ class MainViewModel @Inject constructor(
             }.onSuccess { controller ->
                 mediaController = controller
                 _auxState.update { it.copy(isServiceConnected = true) }
+                pendingPlaybackSearch?.let(orchestrator::playFromSearch)
+                pendingPlaybackSearch = null
             }.onFailure { err ->
                 _auxState.update {
                     it.copy(feedbackMessage = "Playback service error: ${err.message}")
@@ -158,9 +160,15 @@ class MainViewModel @Inject constructor(
 
     fun toggleDjVoice() = orchestrator.toggleDjVoice()
 
-    fun talkToDj() = orchestrator.handleTalkToDjButton()
-
     fun steerWithText(prompt: String) = orchestrator.steerWithText(prompt)
+
+    fun playFromSearch(query: String) {
+        if (mediaController == null) {
+            pendingPlaybackSearch = query
+        } else {
+            orchestrator.playFromSearch(query)
+        }
+    }
 
     fun saveCurrentVibeAsStation() = orchestrator.saveCurrentVibeAsStation()
 
@@ -168,7 +176,7 @@ class MainViewModel @Inject constructor(
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
-        if (controller.isPlaying) controller.pause() else controller.play()
+        if (controller.playWhenReady) controller.pause() else controller.play()
     }
 
     fun skipPrevious() {
@@ -281,10 +289,6 @@ class MainViewModel @Inject constructor(
 
     fun setSyncLikesToYtm(enabled: Boolean) {
         viewModelScope.launch { settingsRepository.setSyncLikesToYtm(enabled) }
-    }
-
-    fun setMicSource(preference: MicSourcePreference) {
-        viewModelScope.launch { settingsRepository.setMicSource(preference) }
     }
 
     fun updateModels(directorModel: String, ttsModel: String) {

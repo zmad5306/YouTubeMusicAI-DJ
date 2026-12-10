@@ -1,13 +1,17 @@
 package com.aidj.ytm.playback
 
 import android.content.Context
+import android.os.SystemClock
+import android.util.Log
 import androidx.annotation.OptIn
 import androidx.core.net.toUri
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
+import androidx.media3.datasource.TransferListener
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import com.aidj.ytm.core.model.AudioStreamInfo
 import com.aidj.ytm.data.ytm.YouTubeMusicClient
@@ -33,21 +37,31 @@ class YtmStreamUrlCache @Inject constructor(
         val cachedAtMs: Long,
     )
 
-    private val cache = ConcurrentHashMap<String, CachedEntry>()
+    private data class StreamKey(val videoId: String, val lowBitrate: Boolean)
+
+    private val cache = ConcurrentHashMap<StreamKey, CachedEntry>()
+    private val lowBitrateTracks = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun getOrResolve(videoId: String): AudioStreamInfo {
         val now = System.currentTimeMillis()
-        val cached = cache[videoId]
+        val key = StreamKey(videoId, videoId in lowBitrateTracks)
+        val cached = cache[key]
         if (cached != null && isFresh(cached, now)) {
             return cached.info
         }
-        val resolved = ytmClient.resolveAudioStream(videoId)
-        cache[videoId] = CachedEntry(resolved, now)
+        val resolved = ytmClient.resolveAudioStream(videoId, preferLowBitrate = key.lowBitrate)
+        cache[key] = CachedEntry(resolved, now)
         return resolved
     }
 
+    fun preferLowerBitrate(videoId: String) {
+        lowBitrateTracks.add(videoId)
+        invalidate(videoId)
+    }
+
     fun invalidate(videoId: String) {
-        cache.remove(videoId)
+        cache.remove(StreamKey(videoId, lowBitrate = false))
+        cache.remove(StreamKey(videoId, lowBitrate = true))
     }
 
     private fun isFresh(entry: CachedEntry, nowMs: Long): Boolean {
@@ -71,7 +85,10 @@ fun createYtmResolvingDataSourceFactory(
     streamCache: YtmStreamUrlCache,
 ): DataSource.Factory {
     val httpFactory = OkHttpDataSource.Factory(okHttpClient)
-    val upstreamFactory = DefaultDataSource.Factory(context, httpFactory)
+        .setTransferListener(AudioTransferDiagnostics())
+    val upstreamFactory = DefaultDataSource.Factory(context) {
+        RangedAudioDataSource(httpFactory.createDataSource())
+    }
 
     return ResolvingDataSource.Factory(upstreamFactory) { dataSpec: DataSpec ->
         if (dataSpec.uri.scheme != MediaItemMapper.SCHEME_YTM) {
@@ -90,7 +107,49 @@ fun createYtmResolvingDataSourceFactory(
         }
         dataSpec.buildUpon()
             .setUri(streamInfo.url.toUri())
-            .setHttpRequestHeaders(streamInfo.requestHeaders)
+            .setHttpRequestHeaders(streamInfo.requestHeaders.filterKeys { !it.equals("Range", ignoreCase = true) })
+            .setCustomData(streamInfo.contentLengthBytes?.takeIf { it > 0 }?.let(::AudioRangePlan))
             .build()
+    }
+}
+
+/** Reports stream delivery without logging URLs, identifying metadata, or request headers. */
+@OptIn(UnstableApi::class)
+private class AudioTransferDiagnostics : TransferListener {
+    private data class Sample(var startedMs: Long, var bytes: Long = 0)
+
+    private val samples = ConcurrentHashMap<DataSource, Sample>()
+
+    override fun onTransferInitializing(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) = Unit
+
+    override fun onTransferStart(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        if (!isNetwork) return
+        samples[source] = Sample(SystemClock.elapsedRealtime())
+        val responseCode = (source as? HttpDataSource)?.responseCode
+        Log.d(TAG, "open status=$responseCode position=${dataSpec.position} length=${dataSpec.length}")
+    }
+
+    override fun onBytesTransferred(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean, bytesTransferred: Int) {
+        val sample = samples[source] ?: return
+        sample.bytes += bytesTransferred
+        val now = SystemClock.elapsedRealtime()
+        val elapsed = now - sample.startedMs
+        if (elapsed >= SAMPLE_INTERVAL_MS) {
+            Log.d(TAG, "received ${sample.bytes} bytes in ${elapsed}ms (${sample.bytes * 8 / elapsed} kbps)")
+            sample.startedMs = now
+            sample.bytes = 0
+        }
+    }
+
+    override fun onTransferEnd(source: DataSource, dataSpec: DataSpec, isNetwork: Boolean) {
+        val sample = samples.remove(source) ?: return
+        if (sample.bytes == 0L) return
+        val elapsed = (SystemClock.elapsedRealtime() - sample.startedMs).coerceAtLeast(1L)
+        Log.d(TAG, "closed after receiving ${sample.bytes} bytes in ${elapsed}ms")
+    }
+
+    private companion object {
+        const val TAG = "YtmTransfer"
+        const val SAMPLE_INTERVAL_MS = 5_000L
     }
 }

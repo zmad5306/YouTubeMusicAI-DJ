@@ -65,9 +65,3 @@ enum class DjTalkFrequency(val displayName: String, val tracksBetweenCheckIns: I
     MINIMAL("Minimal", 6),
     OFF("Off (Music Only)", Int.MAX_VALUE),
 }
-
-enum class MicSourcePreference(val displayName: String) {
-    AUTO("Auto (Car Bluetooth / Phone)"),
-    BLUETOOTH_SCO("Car Bluetooth Mic (SCO)"),
-    PHONE_MIC("Phone Microphone"),
-}

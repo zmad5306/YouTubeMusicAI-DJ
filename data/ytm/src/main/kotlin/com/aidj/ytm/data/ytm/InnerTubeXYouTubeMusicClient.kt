@@ -1,5 +1,6 @@
 package com.aidj.ytm.data.ytm
 
+import android.util.Log
 import com.aidj.ytm.core.datastore.SecureCredentialsStore
 import com.aidj.ytm.core.model.AudioStreamInfo
 import com.aidj.ytm.core.model.Track
@@ -44,6 +45,15 @@ import java.util.concurrent.TimeUnit
 import javax.inject.Inject
 import javax.inject.Named
 import javax.inject.Singleton
+
+internal fun progressiveAudioHints(): ContentHints =
+    ContentHints(wantVideo = false).withStreamCapabilities(
+        allowHls = false,
+        allowSabr = false,
+        allowBoundedRange = false,
+        allowProgressive = true,
+        allowWebmVideo = false,
+    )
 
 @Singleton
 class InnerTubeXYouTubeMusicClient @Inject constructor(
@@ -194,16 +204,24 @@ class InnerTubeXYouTubeMusicClient @Inject constructor(
                 .map { it.toDomainTrack() }
         }
 
-    override suspend fun resolveAudioStream(videoId: String): AudioStreamInfo =
+    override suspend fun resolveAudioStream(videoId: String, preferLowBitrate: Boolean): AudioStreamInfo =
         withContext(Dispatchers.IO) {
             ensureSessionSynced()
             val extracted = extractor.extract(
                 videoId = videoId,
-                hints = ContentHints(wantVideo = false),
-                audioQuality = AudioQuality.HIGH,
+                hints = progressiveAudioHints(),
+                audioQuality = if (preferLowBitrate) AudioQuality.LOW else AudioQuality.HIGH,
             ) ?: error("No stream extracted for videoId=$videoId")
+            check(extracted.sabrBootstrap == null && !extracted.requireBoundedRange) {
+                "YouTube Music returned a stream that needs a different transport"
+            }
             val url = extracted.audioUrl
             require(url.isNotBlank()) { "No playable audio URL extracted for videoId=$videoId" }
+            Log.d(
+                "YtmStream",
+                "Progressive audio itag=${extracted.itag} bitrate=${extracted.bitrate} " +
+                    "mime=${extracted.mimeType} rangeChunks=${extracted.useRangeChunks} lowBitrate=$preferLowBitrate",
+            )
             AudioStreamInfo(
                 videoId = videoId,
                 url = url,
@@ -211,6 +229,7 @@ class InnerTubeXYouTubeMusicClient @Inject constructor(
                 bitrateBps = extracted.bitrate,
                 expiresAtEpochMs = extracted.expiresAt?.toEpochMilliseconds(),
                 requestHeaders = extracted.headers,
+                contentLengthBytes = extracted.contentLengthBytes,
             )
         }
 

@@ -1,15 +1,21 @@
 package com.aidj.ytm.playback
 
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
+import android.view.KeyEvent
 import androidx.annotation.DrawableRes
 import androidx.annotation.OptIn
+import androidx.core.content.IntentCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
@@ -73,7 +79,17 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
+        // Avoid playing a few seconds at a time when the audio stream can't keep up.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMsForStreaming(
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 3_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 6_000,
+            )
+            .build()
         val exoPlayer = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
@@ -87,6 +103,9 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         val session = MediaLibrarySession.Builder(this, exoPlayer, LibrarySessionCallback())
             .setId(SESSION_ID)
             .setExtras(sessionExtras)
+            // Gemini briefly takes audio focus while listening. Keep Pause available until
+            // a real pause command clears the user's intent to play.
+            .setShowPlayButtonIfPlaybackIsSuppressed(false)
             .setMediaButtonPreferences(currentCustomButtons())
             .build()
         mediaLibrarySession = session
@@ -115,26 +134,18 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         return buildCustomButtons(
             djVoiceEnabled = state.djVoiceEnabled,
             isCurrentTrackLoved = state.isCurrentTrackLoved,
-            isListeningForVoice = state.isListeningForVoice,
         )
     }
 
     private fun buildCustomButtons(
         djVoiceEnabled: Boolean,
         isCurrentTrackLoved: Boolean,
-        isListeningForVoice: Boolean,
     ): List<CommandButton> = listOf(
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setDisplayName(if (isCurrentTrackLoved) "Loved" else "Like Track")
             .setCustomIconResId(if (isCurrentTrackLoved) R.drawable.ic_dj_love else R.drawable.ic_dj_love_outline)
             .setSessionCommand(SessionCommand(ACTION_LOVE_TRACK, Bundle.EMPTY))
             .setSlots(CommandButton.SLOT_BACK_SECONDARY, CommandButton.SLOT_OVERFLOW)
-            .build(),
-        CommandButton.Builder(CommandButton.ICON_UNDEFINED)
-            .setDisplayName(if (isListeningForVoice) "Listening…" else "Talk to DJ")
-            .setCustomIconResId(if (isListeningForVoice) R.drawable.ic_dj_mic_active else R.drawable.ic_dj_mic)
-            .setSessionCommand(SessionCommand(ACTION_TALK_TO_DJ, Bundle.EMPTY))
-            .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
             .build(),
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setDisplayName("Switch Direction")
@@ -164,6 +175,32 @@ class AiDjMediaLibraryService : MediaLibraryService() {
     }
 
     private inner class LibrarySessionCallback : MediaLibrarySession.Callback {
+        override fun onMediaButtonEvent(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            intent: Intent,
+        ): Boolean {
+            val key = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+            if (key?.action == KeyEvent.ACTION_DOWN && key.keyCode in setOf(
+                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                )
+            ) {
+                Log.d("AiDjMediaControl", "${KeyEvent.keyCodeToString(key.keyCode)} from ${controllerInfo.packageName}")
+            }
+            return false // Media3 handles the key.
+        }
+
+        override fun onPlayerInteractionFinished(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            playerCommands: Player.Commands,
+        ) {
+            if (playerCommands.contains(Player.COMMAND_PLAY_PAUSE)) {
+                Log.d("AiDjMediaControl", "playWhenReady=${session.player.playWhenReady} after ${controllerInfo.packageName}")
+            }
+        }
 
         override fun onConnect(
             session: MediaSession,
@@ -171,7 +208,6 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         ): MediaSession.ConnectionResult {
             val sessionCommands = MediaSession.ConnectionResult.DEFAULT_SESSION_AND_LIBRARY_COMMANDS
                 .buildUpon()
-                .add(SessionCommand(ACTION_TALK_TO_DJ, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_LOVE_TRACK, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_PIVOT_VIBE, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_TOGGLE_DJ_VOICE, Bundle.EMPTY))
@@ -271,14 +307,20 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
             serviceScope.future {
                 val first = mediaItems.firstOrNull()
-                val searchQuery = first?.requestMetadata?.searchQuery
-                if (!searchQuery.isNullOrBlank()) {
-                    orchestrator.steerWithText(searchQuery)
-                    return@future MediaSession.MediaItemsWithStartPosition(
-                        emptyList(),
-                        C.INDEX_UNSET,
-                        C.TIME_UNSET,
-                    )
+                val searchQuery = first?.let { item ->
+                    item.requestMetadata.searchQuery ?: item.mediaId
+                        .takeIf { it.startsWith(PREFIX_VOICE_STEER) }
+                        ?.removePrefix(PREFIX_VOICE_STEER)
+                }
+                if (searchQuery != null) {
+                    Log.d("AiDjMediaControl", "Playback search via media session from ${controller.packageName}")
+                    if (searchQuery.isBlank()) {
+                        val current = currentQueue()
+                        if (current.mediaItems.isNotEmpty()) return@future current
+                    }
+                    val items = orchestrator.resolvePlaybackSearch(searchQuery)
+                    check(items.isNotEmpty()) { "No playable results for media search" }
+                    return@future MediaSession.MediaItemsWithStartPosition(items, 0, C.TIME_UNSET)
                 }
                 if (first != null && handleVirtualMediaItemSelection(first)) {
                     return@future MediaSession.MediaItemsWithStartPosition(
@@ -308,19 +350,18 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                 if (isForPlayback) {
                     orchestrator.resumeOrStartDefaultStation()
                 }
-                val currentPlayer = player
-                val currentItems = buildList {
-                    if (currentPlayer != null) {
-                        for (i in 0 until currentPlayer.mediaItemCount) {
-                            add(currentPlayer.getMediaItemAt(i))
-                        }
-                    }
-                }
-                val idx = currentPlayer?.currentMediaItemIndex?.takeIf { it in currentItems.indices }
-                    ?: C.INDEX_UNSET
-                val pos = currentPlayer?.currentPosition?.takeIf { idx != C.INDEX_UNSET } ?: C.TIME_UNSET
-                MediaSession.MediaItemsWithStartPosition(currentItems, idx, pos)
+                currentQueue()
             }
+
+        private fun currentQueue(): MediaSession.MediaItemsWithStartPosition {
+            val currentPlayer = player
+            val items = currentPlayer?.let { p -> List(p.mediaItemCount) { p.getMediaItemAt(it) } }.orEmpty()
+            val index = currentPlayer?.currentMediaItemIndex?.takeIf { it in items.indices }
+                ?: C.INDEX_UNSET
+            val position = currentPlayer?.currentPosition?.takeIf { index != C.INDEX_UNSET }
+                ?: C.TIME_UNSET
+            return MediaSession.MediaItemsWithStartPosition(items, index, position)
+        }
 
         override fun onSearch(
             session: MediaLibrarySession,
@@ -387,7 +428,6 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             args: Bundle,
         ): ListenableFuture<SessionResult> {
             when (customCommand.customAction) {
-                ACTION_TALK_TO_DJ -> orchestrator.handleTalkToDjButton()
                 ACTION_LOVE_TRACK -> orchestrator.loveCurrentTrack()
                 ACTION_PIVOT_VIBE -> orchestrator.triggerManualPivot()
                 ACTION_TOGGLE_DJ_VOICE -> orchestrator.toggleDjVoice()
@@ -678,7 +718,6 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         const val PREFIX_VOICE_STEER = "voice_steer:"
         const val ID_LIKED_SONGS_RADIO = "ytm_liked_radio"
 
-        const val ACTION_TALK_TO_DJ = "com.aidj.ytm.action.TALK_TO_DJ"
         const val ACTION_LOVE_TRACK = "com.aidj.ytm.action.LOVE_TRACK"
         const val ACTION_PIVOT_VIBE = "com.aidj.ytm.action.PIVOT_VIBE"
         const val ACTION_TOGGLE_DJ_VOICE = "com.aidj.ytm.action.TOGGLE_DJ_VOICE"

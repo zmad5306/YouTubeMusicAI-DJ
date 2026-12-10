@@ -33,7 +33,6 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
-import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Shuffle
@@ -86,7 +85,6 @@ fun NowPlayingScreen(
     onSkipPrevious: () -> Unit,
     onSkipNext: () -> Unit,
     onSeekTo: (Long) -> Unit,
-    onTalkToDj: () -> Unit,
     onLoveTrack: () -> Unit,
     onPivotVibe: () -> Unit,
     onSaveStation: () -> Unit,
@@ -100,7 +98,7 @@ fun NowPlayingScreen(
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
     val ambientColor by animateColorAsState(
-        targetValue = YtmVisualCatalog.ambientAccentForMood(live.moodState, live.isListeningForVoice),
+        targetValue = YtmVisualCatalog.ambientAccentForMood(live.moodState),
         animationSpec = tween(700),
         label = "ambientGlow",
     )
@@ -148,7 +146,6 @@ fun NowPlayingScreen(
                 onTogglePlayPause = onTogglePlayPause,
                 onSkipPrevious = onSkipPrevious,
                 onSkipNext = onSkipNext,
-                onTalkToDj = onTalkToDj,
                 onLoveTrack = onLoveTrack,
                 onPivotVibe = onPivotVibe,
                 onSaveStation = onSaveStation,
@@ -199,7 +196,6 @@ fun NowPlayingScreen(
                 onTogglePlayPause = onTogglePlayPause,
                 onSkipPrevious = onSkipPrevious,
                 onSkipNext = onSkipNext,
-                onTalkToDj = onTalkToDj,
                 onLoveTrack = onLoveTrack,
                 onPivotVibe = onPivotVibe,
                 onSaveStation = onSaveStation,
@@ -227,7 +223,6 @@ private fun NowPlayingWidescreenContent(
     onTogglePlayPause: () -> Unit,
     onSkipPrevious: () -> Unit,
     onSkipNext: () -> Unit,
-    onTalkToDj: () -> Unit,
     onLoveTrack: () -> Unit,
     onPivotVibe: () -> Unit,
     onSaveStation: () -> Unit,
@@ -295,7 +290,7 @@ private fun NowPlayingWidescreenContent(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f, fill = false),
                             )
-                            if (live.statusBanner != null || live.isThinking) {
+                            if (live.isBuffering || live.statusBanner != null || live.isThinking) {
                                 Row(
                                     modifier = Modifier
                                         .weight(1f, fill = false)
@@ -306,7 +301,7 @@ private fun NowPlayingWidescreenContent(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 ) {
-                                    if (live.isThinking) {
+                                    if (live.isBuffering || live.isThinking) {
                                         CircularProgressIndicator(
                                             modifier = Modifier.size(14.dp),
                                             strokeWidth = 2.dp,
@@ -321,7 +316,7 @@ private fun NowPlayingWidescreenContent(
                                         )
                                     }
                                     Text(
-                                        text = live.statusBanner ?: "Curating next tracks...",
+                                        text = if (live.isBuffering) "Buffering audio…" else live.statusBanner ?: "Curating next tracks...",
                                         style = MaterialTheme.typography.labelMedium,
                                         color = YtmColors.TextPrimary,
                                         maxLines = 1,
@@ -354,7 +349,7 @@ private fun NowPlayingWidescreenContent(
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = live.nowPlayingTitle ?: "Pick a station or talk to your DJ",
+                            text = live.nowPlayingTitle ?: "Pick a station",
                             style = if (isCompactHeight) {
                                 MaterialTheme.typography.headlineSmall
                             } else {
@@ -453,8 +448,8 @@ private fun NowPlayingWidescreenContent(
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
-                            imageVector = if (live.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                            contentDescription = if (live.isPlaying) "Pause" else "Play",
+                            imageVector = if (live.isPlaybackRequested) Icons.Default.Pause else Icons.Default.PlayArrow,
+                            contentDescription = if (live.isPlaybackRequested) "Pause" else "Play",
                             tint = YtmColors.Background,
                             modifier = Modifier.size(if (isCompactHeight) 40.dp else 50.dp),
                         )
@@ -487,48 +482,12 @@ private fun NowPlayingWidescreenContent(
                     }
                 }
 
-                // Car-Friendly Action Strip (Talk to DJ primary + quick steering pills)
+                // Car-friendly quick actions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val listening = live.isListeningForVoice
-                    Row(
-                        modifier = Modifier
-                            .height(52.dp)
-                            .clip(RoundedCornerShape(50))
-                            .background(
-                                if (listening) YtmColors.Crimson
-                                else YtmColors.Crimson.copy(alpha = 0.24f),
-                            )
-                            .border(
-                                1.5.dp,
-                                if (listening) YtmColors.CrimsonGlow else YtmColors.Crimson.copy(alpha = 0.8f),
-                                RoundedCornerShape(50),
-                            )
-                            .clickable(onClick = onTalkToDj)
-                            .padding(horizontal = 24.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        if (listening) {
-                            AnimatedEqualizerIndicator(isActive = true, color = Color.White)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(22.dp),
-                            )
-                        }
-                        Text(
-                            text = if (listening) "Listening..." else "Talk to DJ",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = Color.White,
-                        )
-                    }
-
                     PlayerActionPill(
                         icon = Icons.Default.Shuffle,
                         label = "Switch Vibe",
@@ -569,7 +528,6 @@ private fun NowPlayingPortraitContent(
     onTogglePlayPause: () -> Unit,
     onSkipPrevious: () -> Unit,
     onSkipNext: () -> Unit,
-    onTalkToDj: () -> Unit,
     onLoveTrack: () -> Unit,
     onPivotVibe: () -> Unit,
     onSaveStation: () -> Unit,
@@ -622,7 +580,7 @@ private fun NowPlayingPortraitContent(
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (live.statusBanner != null || live.isThinking) {
+                if (live.isBuffering || live.statusBanner != null || live.isThinking) {
                     Spacer(Modifier.height(2.dp))
                     Row(
                         modifier = Modifier
@@ -633,7 +591,7 @@ private fun NowPlayingPortraitContent(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        if (live.isThinking) {
+                        if (live.isBuffering || live.isThinking) {
                             CircularProgressIndicator(
                                 modifier = Modifier.size(13.dp),
                                 strokeWidth = 2.dp,
@@ -648,7 +606,7 @@ private fun NowPlayingPortraitContent(
                             )
                         }
                         Text(
-                            text = live.statusBanner ?: "Curating next tracks...",
+                            text = if (live.isBuffering) "Buffering audio…" else live.statusBanner ?: "Curating next tracks...",
                             style = MaterialTheme.typography.labelMedium,
                             color = YtmColors.TextPrimary,
                             maxLines = 1,
@@ -694,7 +652,7 @@ private fun NowPlayingPortraitContent(
                     verticalArrangement = Arrangement.spacedBy(3.dp),
                 ) {
                     Text(
-                        text = live.nowPlayingTitle ?: "Pick a station or talk to your DJ",
+                        text = live.nowPlayingTitle ?: "Pick a station",
                         style = MaterialTheme.typography.headlineSmall,
                         color = YtmColors.TextPrimary,
                         maxLines = 1,
@@ -784,8 +742,8 @@ private fun NowPlayingPortraitContent(
                     contentAlignment = Alignment.Center,
                 ) {
                     Icon(
-                        imageVector = if (live.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = if (live.isPlaying) "Pause" else "Play",
+                        imageVector = if (live.isPlaybackRequested) Icons.Default.Pause else Icons.Default.PlayArrow,
+                        contentDescription = if (live.isPlaybackRequested) "Pause" else "Play",
                         tint = YtmColors.Background,
                         modifier = Modifier.size(38.dp),
                     )
@@ -816,49 +774,13 @@ private fun NowPlayingPortraitContent(
             }
         }
 
-        // YT Music Action Pills Row (Talk to DJ primary + quick steering actions)
+        // Quick actions
         item {
             LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 contentPadding = PaddingValues(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                item {
-                    val listening = live.isListeningForVoice
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(
-                                if (listening) YtmColors.Crimson
-                                else YtmColors.Crimson.copy(alpha = 0.2f),
-                            )
-                            .border(
-                                1.dp,
-                                if (listening) YtmColors.CrimsonGlow else YtmColors.Crimson.copy(alpha = 0.7f),
-                                RoundedCornerShape(50),
-                            )
-                            .clickable(onClick = onTalkToDj)
-                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        if (listening) {
-                            AnimatedEqualizerIndicator(isActive = true, color = Color.White)
-                        } else {
-                            Icon(
-                                imageVector = Icons.Default.Mic,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp),
-                            )
-                        }
-                        Text(
-                            text = if (listening) "Listening..." else "Talk to DJ",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = Color.White,
-                        )
-                    }
-                }
                 item {
                     PlayerActionPill(
                         icon = Icons.Default.Shuffle,
@@ -931,7 +853,7 @@ private fun HeroAlbumArtwork(
                 showBadge = true,
                 iconSize = iconSize,
             )
-            if (live.nowPlayingIsDjBreak || live.isListeningForVoice) {
+            if (live.nowPlayingIsDjBreak) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -947,7 +869,7 @@ private fun HeroAlbumArtwork(
                         color = Color.White,
                     )
                     Text(
-                        text = if (live.isListeningForVoice) "LISTENING" else "ON AIR",
+                        text = "ON AIR",
                         style = MaterialTheme.typography.labelSmall,
                         color = Color.White,
                     )
@@ -1125,7 +1047,6 @@ private fun NowPlayingScreenPreview() {
             onSkipPrevious = {},
             onSkipNext = {},
             onSeekTo = {},
-            onTalkToDj = {},
             onLoveTrack = {},
             onPivotVibe = {},
             onSaveStation = {},
@@ -1149,7 +1070,6 @@ private fun NowPlayingCarPreview() {
             onSkipPrevious = {},
             onSkipNext = {},
             onSeekTo = {},
-            onTalkToDj = {},
             onLoveTrack = {},
             onPivotVibe = {},
             onSaveStation = {},
