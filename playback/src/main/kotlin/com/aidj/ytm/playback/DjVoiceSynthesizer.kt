@@ -37,7 +37,10 @@ class DjAudioCache @Inject constructor(
     }
 
     fun deleteClip(path: String) {
-        runCatching { File(path).delete() }
+        try {
+            File(path).delete()
+        } catch (_: Exception) {
+        }
     }
 
     fun evictIfNeeded() {
@@ -110,9 +113,10 @@ class DjVoiceSynthesizer @Inject constructor(
                 var ttsRef: TextToSpeech? = null
 
                 fun cleanup() {
-                    runCatching {
+                    try {
                         ttsRef?.stop()
                         ttsRef?.shutdown()
+                    } catch (_: Exception) {
                     }
                     ttsRef = null
                 }

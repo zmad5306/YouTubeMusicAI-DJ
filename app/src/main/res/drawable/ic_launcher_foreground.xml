@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Equalizer & Radio Wave AI DJ Emblem -->
+    <path
+        android:fillColor="#FF3366"
+        android:pathData="M34,46h6v18h-6zM44,34h6v40h-6zM54,26h6v56h-6zM64,38h6v32h-6zM74,48h6v14h-6z" />
+    <path
+        android:fillColor="#00E5FF"
+        android:pathData="M54,22l2.5,5l5.5,0.8l-4,3.8l1,5.4L54,34.4L49,37l1,-5.4l-4,-3.8l5.5,-0.8z" />
+</vector>

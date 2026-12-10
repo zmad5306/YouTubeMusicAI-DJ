@@ -115,9 +115,7 @@ class MainViewModel @Inject constructor(
         )
     }
 
-    fun deleteSavedStation(id: String) {
-        viewModelScope.launch { savedStationDao.deleteById(id) }
-    }
+    fun deleteSavedStation(id: String) = orchestrator.deleteSavedStation(id)
 
     fun startLikedSongsRadio() = orchestrator.startFromLikedSongs()
 

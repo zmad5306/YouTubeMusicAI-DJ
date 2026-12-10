@@ -35,6 +35,9 @@ class SessionMoodTracker @Inject constructor() : MoodTracker {
     override var activeVibe: VibeProfile? = null
         private set
 
+    override val activeCooldownArtists: Set<String>
+        get() = cooldownSet.toSet()
+
     private var consecutiveHardSkips: Int = 0
     private var consecutiveFullListens: Int = 0
 

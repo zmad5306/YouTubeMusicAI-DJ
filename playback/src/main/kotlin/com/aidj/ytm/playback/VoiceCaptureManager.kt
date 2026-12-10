@@ -79,9 +79,10 @@ class VoiceCaptureManager @Inject constructor(
 
             val preferredInput = resolvePreferredMicDevice(audioManager, micSource)
             if (preferredInput != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching {
+                try {
                     audioManager?.setCommunicationDevice(preferredInput)
                     scoDeviceEnabled = true
+                } catch (_: Exception) {
                 }
             }
 
@@ -119,7 +120,10 @@ class VoiceCaptureManager @Inject constructor(
             }
 
             if (preferredInput != null) {
-                runCatching { recorder.preferredDevice = preferredInput }
+                try {
+                    recorder.preferredDevice = preferredInput
+                } catch (_: Exception) {
+                }
             }
 
             val pcmOut = ByteArrayOutputStream(SAMPLE_RATE_HZ * 2 * 4)
@@ -162,7 +166,10 @@ class VoiceCaptureManager @Inject constructor(
                     }
                 }
             } finally {
-                runCatching { recorder.stop() }
+                try {
+                    recorder.stop()
+                } catch (_: Exception) {
+                }
                 recorder.release()
             }
 
@@ -182,7 +189,10 @@ class VoiceCaptureManager @Inject constructor(
             )
         } finally {
             if (scoDeviceEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                runCatching { audioManager?.clearCommunicationDevice() }
+                try {
+                    audioManager?.clearCommunicationDevice()
+                } catch (_: Exception) {
+                }
             }
             activelyCapturing.set(false)
             manualStopRequested.set(false)
@@ -222,7 +232,7 @@ class VoiceCaptureManager @Inject constructor(
     }
 
     private fun playToneChime(frequencyHz: Double, durationMs: Int) {
-        runCatching {
+        try {
             val sampleRate = 24_000
             val count = (sampleRate * durationMs) / 1_000
             val samples = ShortArray(count)
@@ -257,6 +267,7 @@ class VoiceCaptureManager @Inject constructor(
             Thread.sleep(durationMs.toLong() + 30L)
             track.stop()
             track.release()
+        } catch (_: Exception) {
         }
     }
 

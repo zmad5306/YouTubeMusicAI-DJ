@@ -51,6 +51,10 @@ class SessionMoodTrackerTest {
         assertEquals(DjDirective.PIVOT_DIRECTION, second.recommendedDirective)
         assertTrue(second.cooldownArtists.contains("Artist A"))
         assertTrue(second.cooldownArtists.contains("Artist B"))
+        assertEquals(second.cooldownArtists, tracker.activeCooldownArtists)
+
+        tracker.reset()
+        assertTrue(tracker.activeCooldownArtists.isEmpty())
     }
 
     @Test
