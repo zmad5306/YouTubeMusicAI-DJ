@@ -1,9 +1,13 @@
 package com.aidj.ytm.playback
 
+import android.app.PendingIntent
+import android.app.SearchManager
 import android.content.Intent
+import android.os.BadParcelableException
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.util.Log
 import android.view.KeyEvent
 import androidx.annotation.DrawableRes
@@ -100,14 +104,15 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, true)
             putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, true)
         }
-        val session = MediaLibrarySession.Builder(this, exoPlayer, LibrarySessionCallback())
+        val sessionBuilder = MediaLibrarySession.Builder(this, exoPlayer, LibrarySessionCallback())
             .setId(SESSION_ID)
             .setExtras(sessionExtras)
             // Gemini briefly takes audio focus while listening. Keep Pause available until
             // a real pause command clears the user's intent to play.
             .setShowPlayButtonIfPlaybackIsSuppressed(false)
             .setMediaButtonPreferences(currentCustomButtons())
-            .build()
+        buildSessionActivityPendingIntent()?.let(sessionBuilder::setSessionActivity)
+        val session = sessionBuilder.build()
         mediaLibrarySession = session
 
         orchestrator.attachPlayer(
@@ -127,6 +132,18 @@ class AiDjMediaLibraryService : MediaLibraryService() {
 
     private fun postOnMain(block: () -> Unit) {
         Handler(Looper.getMainLooper()).post(block)
+    }
+
+    private fun buildSessionActivityPendingIntent(): PendingIntent? {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        } ?: return null
+        return PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
     }
 
     private fun currentCustomButtons(): List<CommandButton> {
@@ -308,9 +325,18 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             serviceScope.future {
                 val first = mediaItems.firstOrNull()
                 val searchQuery = first?.let { item ->
-                    item.requestMetadata.searchQuery ?: item.mediaId
-                        .takeIf { it.startsWith(PREFIX_VOICE_STEER) }
-                        ?.removePrefix(PREFIX_VOICE_STEER)
+                    val extras = item.requestMetadata.extras
+                    resolveMediaSearchQuery(
+                        searchQuery = item.requestMetadata.searchQuery,
+                        mediaId = item.mediaId,
+                        extraLookup = { key ->
+                            try {
+                                extras?.getString(key)
+                            } catch (_: BadParcelableException) {
+                                null
+                            }
+                        },
+                    )
                 }
                 if (searchQuery != null) {
                     Log.d("AiDjMediaControl", "Playback search via media session from ${controller.packageName}")
@@ -723,5 +749,38 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         const val ACTION_TOGGLE_DJ_VOICE = "com.aidj.ytm.action.TOGGLE_DJ_VOICE"
 
         private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
+
+        @Suppress("DEPRECATION")
+        internal val MEDIA_SEARCH_EXTRA_KEYS: List<String> = listOf(
+            SearchManager.QUERY,
+            MediaStore.EXTRA_MEDIA_GENRE,
+            MediaStore.EXTRA_MEDIA_PLAYLIST,
+            MediaStore.EXTRA_MEDIA_TITLE,
+            MediaStore.EXTRA_MEDIA_ARTIST,
+            MediaStore.EXTRA_MEDIA_ALBUM,
+        )
+
+        internal fun resolveMediaSearchQuery(
+            searchQuery: String?,
+            mediaId: String,
+            extraLookup: (String) -> String?,
+        ): String? {
+            val trimmedQuery = searchQuery?.trim()
+            if (!trimmedQuery.isNullOrEmpty()) return trimmedQuery
+
+            if (searchQuery != null || mediaId.isBlank()) {
+                val extraQuery = MEDIA_SEARCH_EXTRA_KEYS
+                    .asSequence()
+                    .mapNotNull { key -> extraLookup(key)?.trim() }
+                    .firstOrNull { it.isNotEmpty() }
+                if (extraQuery != null) return extraQuery
+                if (searchQuery != null) return ""
+            }
+
+            return mediaId
+                .takeIf { it.startsWith(PREFIX_VOICE_STEER) }
+                ?.removePrefix(PREFIX_VOICE_STEER)
+                ?.trim()
+        }
     }
 }
