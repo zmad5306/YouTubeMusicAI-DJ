@@ -17,6 +17,7 @@ data class MoodEvaluation(
 interface MoodTracker {
     val currentState: SessionMoodState
     val activeVibe: VibeProfile?
+    val activeCooldownArtists: Set<String>
     fun recordOutcome(outcome: TrackOutcome): MoodEvaluation
     fun onVoiceSteeringApplied(newVibe: VibeProfile): MoodEvaluation
     fun onExplicitPivotRequested(): MoodEvaluation

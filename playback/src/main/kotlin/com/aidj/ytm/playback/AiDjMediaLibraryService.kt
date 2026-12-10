@@ -82,14 +82,26 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             .build()
         mediaLibrarySession = session
 
-        orchestrator.attachPlayer(exoPlayer) {
-            serviceScope.guavaRefreshButtons()
-        }
+        orchestrator.attachPlayer(
+            player = exoPlayer,
+            onButtonsChanged = {
+                serviceScope.launchOnMain {
+                    val enabled = orchestrator.liveState.value.djVoiceEnabled
+                    mediaLibrarySession?.setMediaButtonPreferences(buildCustomButtons(enabled))
+                }
+            },
+            onBrowseChanged = { parentId, itemCount ->
+                serviceScope.launchOnMain {
+                    mediaLibrarySession?.notifyChildrenChanged(parentId, itemCount, null)
+                }
+            },
+        )
     }
 
-    private fun CoroutineScope.guavaRefreshButtons() {
-        val enabled = orchestrator.liveState.value.djVoiceEnabled
-        mediaLibrarySession?.setMediaButtonPreferences(buildCustomButtons(enabled))
+    private fun CoroutineScope.launchOnMain(block: () -> Unit) {
+        kotlinx.coroutines.CoroutineScope(coroutineContext).run {
+            android.os.Handler(android.os.Looper.getMainLooper()).post(block)
+        }
     }
 
     private fun buildCustomButtons(djVoiceEnabled: Boolean): List<CommandButton> = listOf(
@@ -251,6 +263,29 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                     }
                 }
                 MediaSession.MediaItemsWithStartPosition(resolved, startIndex, startPositionMs)
+            }
+
+        override fun onPlaybackResumption(
+            mediaSession: MediaSession,
+            controller: MediaSession.ControllerInfo,
+            isForPlayback: Boolean,
+        ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
+            serviceScope.future {
+                if (isForPlayback) {
+                    orchestrator.resumeOrStartDefaultStation()
+                }
+                val currentPlayer = player
+                val currentItems = buildList {
+                    if (currentPlayer != null) {
+                        for (i in 0 until currentPlayer.mediaItemCount) {
+                            add(currentPlayer.getMediaItemAt(i))
+                        }
+                    }
+                }
+                val idx = currentPlayer?.currentMediaItemIndex?.takeIf { it in currentItems.indices }
+                    ?: C.INDEX_UNSET
+                val pos = currentPlayer?.currentPosition?.takeIf { idx != C.INDEX_UNSET } ?: C.TIME_UNSET
+                MediaSession.MediaItemsWithStartPosition(currentItems, idx, pos)
             }
 
         override fun onSearch(

@@ -14,6 +14,7 @@ object MediaItemMapper {
     const val EXTRA_VIDEO_ID = "com.aidj.ytm.extra.VIDEO_ID"
     const val EXTRA_DURATION_MS = "com.aidj.ytm.extra.DURATION_MS"
     const val EXTRA_DJ_SCRIPT = "com.aidj.ytm.extra.DJ_SCRIPT"
+    const val EXTRA_DJ_CLIP_PATH = "com.aidj.ytm.extra.DJ_CLIP_PATH"
 
     fun fromTrack(track: Track, reason: String? = null): MediaItem {
         val extras = Bundle().apply {
@@ -40,15 +41,17 @@ object MediaItemMapper {
             .build()
     }
 
-    fun fromDjBreak(djBreak: QueueItem.DjBreak): MediaItem {
+    fun fromDjBreak(djBreak: QueueItem.DjBreak, artworkUri: Uri? = null): MediaItem {
         val extras = Bundle().apply {
             putBoolean(EXTRA_IS_DJ_BREAK, true)
             putString(EXTRA_DJ_SCRIPT, djBreak.script)
+            putString(EXTRA_DJ_CLIP_PATH, djBreak.audioFilePath)
         }
         val metadata = MediaMetadata.Builder()
             .setTitle(djBreak.title)
             .setArtist(djBreak.subtitle)
             .setSubtitle(djBreak.script)
+            .setArtworkUri(artworkUri)
             .setIsBrowsable(false)
             .setIsPlayable(true)
             .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
@@ -64,6 +67,9 @@ object MediaItemMapper {
 
     fun isDjBreak(item: MediaItem?): Boolean =
         item?.mediaMetadata?.extras?.getBoolean(EXTRA_IS_DJ_BREAK, false) == true
+
+    fun djClipPath(item: MediaItem?): String? =
+        item?.mediaMetadata?.extras?.getString(EXTRA_DJ_CLIP_PATH)
 
     fun videoId(item: MediaItem?): String? =
         item?.mediaMetadata?.extras?.getString(EXTRA_VIDEO_ID)

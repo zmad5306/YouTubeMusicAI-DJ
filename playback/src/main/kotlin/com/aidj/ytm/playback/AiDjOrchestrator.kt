@@ -1,8 +1,11 @@
 package com.aidj.ytm.playback
 
+import android.content.Context
+import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import com.aidj.ytm.core.database.ListeningEventDao
 import com.aidj.ytm.core.database.ListeningEventEntity
@@ -33,6 +36,7 @@ import com.aidj.ytm.data.ytm.TrackResolver
 import com.aidj.ytm.data.ytm.YouTubeMusicClient
 import com.aidj.ytm.engine.dj.DjScriptScheduler
 import com.aidj.ytm.engine.dj.SessionMoodTracker
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -86,7 +90,9 @@ data class AiDjLiveState(
 
 @Singleton
 class AiDjOrchestrator @Inject constructor(
+    @ApplicationContext private val appContext: Context,
     private val ytmClient: YouTubeMusicClient,
+    private val streamUrlCache: YtmStreamUrlCache,
     private val trackResolver: TrackResolver,
     private val geminiDirector: GeminiDirectorClient,
     private val voiceSynthesizer: DjVoiceSynthesizer,
@@ -106,6 +112,10 @@ class AiDjOrchestrator @Inject constructor(
     private val curationMutex = Mutex()
     private val json = Json { ignoreUnknownKeys = true }
 
+    private val djArtworkUri: Uri by lazy {
+        Uri.parse("android.resource://${appContext.packageName}/${R.drawable.ic_dj_artwork}")
+    }
+
     private val _liveState = MutableStateFlow(AiDjLiveState())
     val liveState: StateFlow<AiDjLiveState> = _liveState.asStateFlow()
 
@@ -115,12 +125,17 @@ class AiDjOrchestrator @Inject constructor(
     @Volatile
     private var onCustomButtonsInvalidated: (() -> Unit)? = null
 
+    @Volatile
+    private var onBrowseChildrenChanged: ((parentId: String, itemCount: Int) -> Unit)? = null
+
     private var activeStationPrompt: String = BuiltInCatalog.defaultStations.first().seedPrompt
     private val recentSessionOutcomes = mutableListOf<TrackOutcome>()
     private val playedVideoIds = LinkedHashSet<String>()
+    private val retriedVideoIds = mutableSetOf<String>()
 
-    // Telemetry tracking for the currently playing music item
+    // Telemetry tracking for the currently playing item
     private var trackedVideoId: String? = null
+    private var trackedDjClipPath: String? = null
     private var trackedTitle: String = ""
     private var trackedArtist: String = ""
     private var trackedDurationMs: Long = 0L
@@ -141,9 +156,14 @@ class AiDjOrchestrator @Inject constructor(
         }
     }
 
-    fun attachPlayer(player: Player, onButtonsChanged: () -> Unit) {
+    fun attachPlayer(
+        player: Player,
+        onButtonsChanged: () -> Unit,
+        onBrowseChanged: (parentId: String, itemCount: Int) -> Unit = { _, _ -> },
+    ) {
         attachedPlayer = player
         onCustomButtonsInvalidated = onButtonsChanged
+        onBrowseChildrenChanged = onBrowseChanged
         player.addListener(playerListener)
         syncPlayerUiState(player)
     }
@@ -153,6 +173,31 @@ class AiDjOrchestrator @Inject constructor(
         if (attachedPlayer === player) {
             attachedPlayer = null
             onCustomButtonsInvalidated = null
+            onBrowseChildrenChanged = null
+        }
+    }
+
+    fun resumeOrStartDefaultStation() {
+        val player = attachedPlayer
+        if (player != null && player.mediaItemCount > 0) {
+            mainHandler.post {
+                player.prepare()
+                player.play()
+            }
+            return
+        }
+        scope.launch {
+            val latestSaved = runCatching { savedStationDao.getAll().firstOrNull() }.getOrNull()
+            val preset = latestSaved?.let {
+                StationPreset(
+                    id = it.id,
+                    title = it.title,
+                    subtitle = it.subtitle,
+                    seedPrompt = it.seedPrompt,
+                    isPersonalSeed = true,
+                )
+            } ?: BuiltInCatalog.defaultStations.first()
+            startStation(preset)
         }
     }
 
@@ -403,7 +448,17 @@ class AiDjOrchestrator @Inject constructor(
                     lastPlayedEpochMs = now,
                 ),
             )
+            val stationCount = BuiltInCatalog.defaultStations.size + savedStationDao.getAll().size
+            onBrowseChildrenChanged?.invoke(AiDjMediaLibraryService.TAB_STATIONS, stationCount)
             _liveState.update { it.copy(statusBanner = "Saved station: $title") }
+        }
+    }
+
+    fun deleteSavedStation(id: String) {
+        scope.launch {
+            savedStationDao.deleteById(id)
+            val stationCount = BuiltInCatalog.defaultStations.size + savedStationDao.getAll().size
+            onBrowseChildrenChanged?.invoke(AiDjMediaLibraryService.TAB_STATIONS, stationCount)
         }
     }
 
@@ -440,6 +495,7 @@ class AiDjOrchestrator @Inject constructor(
                     title = "AI DJ",
                     subtitle = "Voice Notice",
                 ),
+                artworkUri = djArtworkUri,
             )
             withContext(Dispatchers.Main) {
                 val player = attachedPlayer ?: return@withContext
@@ -473,7 +529,7 @@ class AiDjOrchestrator @Inject constructor(
             cooldownDao.pruneExpired(now)
             val cooldownArtists = (
                 cooldownDao.getActive(now).map { it.value } +
-                    moodTracker.currentCooldownsOrEmpty()
+                    moodTracker.activeCooldownArtists
                 ).toSet()
 
             val directorResponse: DjDirectorResponse? = if (!apiKey.isNullOrBlank()) {
@@ -553,6 +609,7 @@ class AiDjOrchestrator @Inject constructor(
                             title = "AI DJ • ${settings.djPersona.displayName}",
                             subtitle = directorResponse?.vibeProfile?.summary ?: _liveState.value.stationTitle,
                         ),
+                        artworkUri = djArtworkUri,
                     )
                 }
             }
@@ -677,7 +734,7 @@ class AiDjOrchestrator @Inject constructor(
             topArtists = topArtists,
             updatedAtEpochMs = now,
         )
-        runCatching {
+        try {
             tasteSnapshotDao.upsert(
                 TasteSnapshotEntity(
                     id = 1,
@@ -685,13 +742,10 @@ class AiDjOrchestrator @Inject constructor(
                     updatedAtEpochMs = now,
                 ),
             )
+        } catch (_: Exception) {
         }
         return snapshot
     }
-
-    private fun SessionMoodTracker.currentCooldownsOrEmpty(): Set<String> =
-        // Exposed via last evaluation / DB; DB holds persisted session cooldowns.
-        emptySet()
 
     private suspend fun persistCooldowns(artists: Set<String>) {
         if (artists.isEmpty()) return
@@ -731,7 +785,9 @@ class AiDjOrchestrator @Inject constructor(
             val player = attachedPlayer ?: return@withContext
             val currentIdx = player.currentMediaItemIndex
             for (i in (player.mediaItemCount - 1) downTo (currentIdx + 1)) {
-                if (MediaItemMapper.isDjBreak(player.getMediaItemAt(i))) {
+                val item = player.getMediaItemAt(i)
+                if (MediaItemMapper.isDjBreak(item)) {
+                    MediaItemMapper.djClipPath(item)?.let { djAudioCache.deleteClip(it) }
                     player.removeMediaItem(i)
                 }
             }
@@ -815,9 +871,20 @@ class AiDjOrchestrator @Inject constructor(
         }
     }
 
+    private fun cleanupFinishedDjClipIfAny() {
+        val finishedClip = trackedDjClipPath ?: return
+        trackedDjClipPath = null
+        scope.launch { djAudioCache.deleteClip(finishedClip) }
+    }
+
     private fun beginTrackingItem(item: MediaItem?, isPlaying: Boolean) {
         resetTrackedSong()
-        if (item == null || MediaItemMapper.isDjBreak(item)) return
+        if (item == null) return
+
+        if (MediaItemMapper.isDjBreak(item)) {
+            trackedDjClipPath = MediaItemMapper.djClipPath(item)
+            return
+        }
 
         val vid = MediaItemMapper.videoId(item) ?: return
         playedVideoIds.add(vid)
@@ -882,6 +949,7 @@ class AiDjOrchestrator @Inject constructor(
         }
 
         val isDjBreak = MediaItemMapper.isDjBreak(current)
+        val previousUpNext = _liveState.value.upNext
         _liveState.update {
             it.copy(
                 isPlaying = player.isPlaying,
@@ -893,6 +961,9 @@ class AiDjOrchestrator @Inject constructor(
                 isCurrentTrackLoved = trackedExplicitLike,
                 upNext = upNextList,
             )
+        }
+        if (upNextList != previousUpNext) {
+            onBrowseChildrenChanged?.invoke(AiDjMediaLibraryService.TAB_UP_NEXT, upNextList.size)
         }
     }
 
@@ -915,7 +986,8 @@ class AiDjOrchestrator @Inject constructor(
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             val player = attachedPlayer ?: return
 
-            // Clean up finished DJ clip file if previous item was a DJ clip
+            cleanupFinishedDjClipIfAny()
+
             if (suppressNextTransitionTelemetry) {
                 suppressNextTransitionTelemetry = false
                 beginTrackingItem(mediaItem, player.isPlaying)
@@ -962,6 +1034,39 @@ class AiDjOrchestrator @Inject constructor(
                 maybeScheduleQueuePrefetch(player)
             }
             syncPlayerUiState(player)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val player = attachedPlayer ?: return
+            val failedItem = player.currentMediaItem
+            val failedVideoId = MediaItemMapper.videoId(failedItem)
+
+            if (failedVideoId != null && retriedVideoIds.add(failedVideoId)) {
+                // First failure: invalidate possibly-expired stream URL and retry once
+                streamUrlCache.invalidate(failedVideoId)
+                _liveState.update { it.copy(statusBanner = "Refreshing stream URL...") }
+                player.prepare()
+                player.play()
+                return
+            }
+
+            // Second failure (or broken DJ clip): skip cleanly without penalizing mood tracker
+            cleanupFinishedDjClipIfAny()
+            resetTrackedSong()
+            if (player.hasNextMediaItem()) {
+                _liveState.update {
+                    it.copy(statusBanner = "Skipped unavailable track (${error.errorCodeName})")
+                }
+                suppressNextTransitionTelemetry = true
+                player.seekToNextMediaItem()
+                player.prepare()
+                player.play()
+            } else {
+                _liveState.update {
+                    it.copy(statusBanner = "Track unavailable — fetching fresh tracks...")
+                }
+                maybeScheduleQueuePrefetch(player)
+            }
         }
     }
 
