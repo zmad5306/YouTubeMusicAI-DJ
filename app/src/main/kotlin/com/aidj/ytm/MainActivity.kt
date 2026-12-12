@@ -1,18 +1,22 @@
 package com.aidj.ytm
 
 import android.Manifest
+import android.app.AlertDialog
 import android.app.SearchManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.BadParcelableException
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -20,6 +24,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.DirectionsCar
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Settings
@@ -61,6 +67,21 @@ class MainActivity : ComponentActivity() {
 
     private var pendingDriveStart = false
 
+    private val microphonePermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            viewModel.talkToDj()
+        } else if (!shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)) {
+            AlertDialog.Builder(this)
+                .setTitle("Microphone access")
+                .setMessage("Enable microphone access in app settings to make voice requests.")
+                .setPositiveButton("App settings") { _, _ ->
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", packageName, null)))
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -69,7 +90,7 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             YtmAiDjTheme {
-                AiDjRootScreen(viewModel)
+                AiDjRootScreen(viewModel, onTalkToDj = ::talkToDj)
             }
         }
         if (savedInstanceState == null) handleLaunchIntent(intent)
@@ -90,6 +111,21 @@ class MainActivity : ComponentActivity() {
         ) {
             driveModeController.start()
             moveTaskToBack(true)
+        }
+    }
+
+    private fun talkToDj() {
+        val permission = Manifest.permission.RECORD_AUDIO
+        when {
+            ContextCompat.checkSelfPermission(this, permission) == PackageManager.PERMISSION_GRANTED ->
+                viewModel.talkToDj()
+            shouldShowRequestPermissionRationale(permission) -> AlertDialog.Builder(this)
+                .setTitle("Microphone access")
+                .setMessage("Talk to DJ uses the microphone to hear your request.")
+                .setPositiveButton("Continue") { _, _ -> microphonePermission.launch(permission) }
+                .setNegativeButton("Cancel", null)
+                .show()
+            else -> microphonePermission.launch(permission)
         }
     }
 
@@ -125,7 +161,7 @@ class MainActivity : ComponentActivity() {
 }
 
 @Composable
-private fun AiDjRootScreen(viewModel: MainViewModel) {
+private fun AiDjRootScreen(viewModel: MainViewModel, onTalkToDj: () -> Unit) {
     val hasGeminiKey by viewModel.hasGeminiKey.collectAsStateWithLifecycle()
     val ytmCreds by viewModel.ytmCredentials.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -137,6 +173,7 @@ private fun AiDjRootScreen(viewModel: MainViewModel) {
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var settingsFromTab by rememberSaveable { mutableIntStateOf(0) }
+    var driveFromTab by rememberSaveable { mutableIntStateOf(2) }
     var showYtmLogin by remember { mutableStateOf(false) }
 
     if (showYtmLogin) {
@@ -155,10 +192,15 @@ private fun AiDjRootScreen(viewModel: MainViewModel) {
         selectedTab = 2
     }
     val leaveSettings = { selectedTab = settingsFromTab }
+    val openDriveMode = {
+        driveFromTab = selectedTab
+        selectedTab = 3
+    }
+    val leaveDriveMode = { selectedTab = driveFromTab }
     BackHandler(enabled = selectedTab != 0) {
         when (selectedTab) {
             2 -> leaveSettings()
-            3 -> selectedTab = 2
+            3 -> leaveDriveMode()
             else -> selectedTab = 0
         }
     }
@@ -194,6 +236,7 @@ private fun AiDjRootScreen(viewModel: MainViewModel) {
                     onPivotVibe = viewModel::triggerManualPivot,
                     onSaveStation = viewModel::saveCurrentVibeAsStation,
                     onToggleDjVoice = viewModel::toggleDjVoice,
+                    onTalkToDj = onTalkToDj,
                     onSteerWithText = viewModel::steerWithText,
                     navigationActions = {
                         Row {
@@ -235,13 +278,14 @@ private fun AiDjRootScreen(viewModel: MainViewModel) {
                     navigationActions = {
                         Row {
                             YtmInlineNavButton(Icons.Outlined.GraphicEq, "Now Playing") { selectedTab = 0 }
+                            YtmInlineNavButton(Icons.Outlined.DirectionsCar, "Drive Mode", onClick = openDriveMode)
                             YtmInlineNavButton(Icons.Outlined.Settings, "Settings", onClick = openSettings)
                         }
                     },
                 )
                 3 -> Column(modifier = Modifier.padding(padding).fillMaxSize()) {
-                    YtmInlineNavButton(Icons.Outlined.Settings, "Back to Settings") { selectedTab = 2 }
-                    DriveTab(modifier = Modifier.weight(1f), viewModel = viewModel)
+                    YtmInlineNavButton(Icons.AutoMirrored.Outlined.ArrowBack, "Back", onClick = leaveDriveMode)
+                    DriveTab(modifier = Modifier.weight(1f), viewModel = viewModel, onTalkToDj = onTalkToDj)
                 }
                 else -> SetupScreen(
                     modifier = Modifier.padding(padding),
@@ -259,7 +303,7 @@ private fun AiDjRootScreen(viewModel: MainViewModel) {
                     onUpdateModels = viewModel::updateModels,
                     onBack = leaveSettings,
                     handsFreeSettings = {
-                        OutlinedButton(onClick = { selectedTab = 3 }) { Text("Drive Mode") }
+                        OutlinedButton(onClick = openDriveMode) { Text("Drive Mode") }
                         HandsFreeVoiceSettingsCard(settings, auxState, wakeModel, viewModel)
                     },
                 )

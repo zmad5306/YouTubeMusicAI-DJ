@@ -54,6 +54,7 @@ import com.aidj.ytm.ui.MainViewModel
 fun DriveTab(
     modifier: Modifier,
     viewModel: MainViewModel,
+    onTalkToDj: () -> Unit,
 ) {
     val context = LocalContext.current
     val drive by viewModel.driveMode.collectAsStateWithLifecycle()
@@ -64,24 +65,28 @@ fun DriveTab(
     val live by viewModel.liveState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
 
+    fun hasPermission(permission: String): Boolean =
+        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
-    ) { results ->
-        if (results[Manifest.permission.RECORD_AUDIO] == true) viewModel.startDriveMode()
+    ) {
+        if (hasPermission(Manifest.permission.RECORD_AUDIO)) viewModel.startDriveMode()
     }
 
     fun startDrive() {
-        val hasMic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
-            PackageManager.PERMISSION_GRANTED
-        if (hasMic) {
+        val missingPermissions = buildList {
+            if (!hasPermission(Manifest.permission.RECORD_AUDIO)) add(Manifest.permission.RECORD_AUDIO)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                !hasPermission(Manifest.permission.POST_NOTIFICATIONS)
+            ) {
+                add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        if (missingPermissions.isEmpty()) {
             viewModel.startDriveMode()
         } else {
-            permissionLauncher.launch(
-                buildList {
-                    add(Manifest.permission.RECORD_AUDIO)
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) add(Manifest.permission.POST_NOTIFICATIONS)
-                }.toTypedArray(),
-            )
+            permissionLauncher.launch(missingPermissions.toTypedArray())
         }
     }
 
@@ -170,7 +175,7 @@ fun DriveTab(
 
         // Big controls
         Button(
-            onClick = viewModel::talkToDj,
+            onClick = onTalkToDj,
             modifier = Modifier
                 .fillMaxWidth()
                 .height(112.dp),

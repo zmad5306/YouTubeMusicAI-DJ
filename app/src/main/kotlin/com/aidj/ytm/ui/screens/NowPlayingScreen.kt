@@ -33,6 +33,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Shuffle
@@ -89,6 +90,7 @@ fun NowPlayingScreen(
     onPivotVibe: () -> Unit,
     onSaveStation: () -> Unit,
     onToggleDjVoice: () -> Unit,
+    onTalkToDj: () -> Unit,
     onSteerWithText: (String) -> Unit,
     modifier: Modifier = Modifier,
     navigationActions: @Composable () -> Unit = {},
@@ -150,6 +152,7 @@ fun NowPlayingScreen(
                 onPivotVibe = onPivotVibe,
                 onSaveStation = onSaveStation,
                 onToggleDjVoice = onToggleDjVoice,
+                onTalkToDj = onTalkToDj,
                 navigationActions = navigationActions,
             )
         } else {
@@ -200,6 +203,7 @@ fun NowPlayingScreen(
                 onPivotVibe = onPivotVibe,
                 onSaveStation = onSaveStation,
                 onToggleDjVoice = onToggleDjVoice,
+                onTalkToDj = onTalkToDj,
                 navigationActions = navigationActions,
             )
         }
@@ -227,6 +231,7 @@ private fun NowPlayingWidescreenContent(
     onPivotVibe: () -> Unit,
     onSaveStation: () -> Unit,
     onToggleDjVoice: () -> Unit,
+    onTalkToDj: () -> Unit,
     navigationActions: @Composable () -> Unit,
 ) {
     val artSize = (maxHeight - 64.dp).coerceIn(220.dp, 460.dp)
@@ -372,13 +377,13 @@ private fun NowPlayingWidescreenContent(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     IconButton(
-                        onClick = onPivotVibe,
+                        onClick = onTalkToDj,
                         modifier = Modifier.size(56.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Shuffle,
-                            contentDescription = "Switch Direction",
-                            tint = Color.White.copy(alpha = 0.85f),
+                            imageVector = if (live.isListeningForVoice) Icons.AutoMirrored.Filled.Send else Icons.Default.Mic,
+                            contentDescription = if (live.isListeningForVoice) "Send voice request" else "Talk to DJ",
+                            tint = if (live.isListeningForVoice) YtmColors.CrimsonGlow else Color.White,
                             modifier = Modifier.size(30.dp),
                         )
                     }
@@ -488,6 +493,7 @@ private fun NowPlayingPortraitContent(
     onPivotVibe: () -> Unit,
     onSaveStation: () -> Unit,
     onToggleDjVoice: () -> Unit,
+    onTalkToDj: () -> Unit,
     navigationActions: @Composable () -> Unit,
 ) {
     LazyColumn(
@@ -737,6 +743,14 @@ private fun NowPlayingPortraitContent(
                 contentPadding = PaddingValues(horizontal = 20.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                item {
+                    PlayerActionPill(
+                        icon = if (live.isListeningForVoice) Icons.AutoMirrored.Filled.Send else Icons.Default.Mic,
+                        label = if (live.isListeningForVoice) "Send voice request" else "Talk to DJ",
+                        iconTint = if (live.isListeningForVoice) YtmColors.CrimsonGlow else Color.White,
+                        onClick = onTalkToDj,
+                    )
+                }
                 item {
                     PlayerActionPill(
                         icon = Icons.Default.Shuffle,
@@ -1007,6 +1021,7 @@ private fun NowPlayingScreenPreview() {
             onPivotVibe = {},
             onSaveStation = {},
             onToggleDjVoice = {},
+            onTalkToDj = {},
             onSteerWithText = {},
         )
     }
@@ -1030,6 +1045,7 @@ private fun NowPlayingCarPreview() {
             onPivotVibe = {},
             onSaveStation = {},
             onToggleDjVoice = {},
+            onTalkToDj = {},
             onSteerWithText = {},
         )
     }

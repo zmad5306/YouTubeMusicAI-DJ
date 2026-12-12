@@ -46,12 +46,12 @@ Requires JDK 21 and Android SDK (API 35/36).
    - Open **Android Auto** settings on your phone → scroll to **Version** and tap 10 times to enable Developer Settings → open **Developer Settings** → enable **Unknown sources**.
 
 ## Hands-free Driving Setup
-1. Open the app → **Setup**: sign in to YouTube Music, save your Gemini API key, tap **Grant Mic & Notification Permissions**.
-2. In **Setup → Hands-free voice**, download the offline **"Hey DJ"** model (~40 MB, one time; it also auto-downloads on Wi-Fi when Drive Mode starts). Optionally tap **Test voice** to check Gemini Live.
+1. In **Settings**, sign in to YouTube Music and save your Gemini API key.
+2. In **Settings → Hands-free voice**, download the offline **"Hey DJ"** model (~40 MB, one time). It also downloads on unmetered Wi-Fi when Drive Mode starts. Tap **Test voice** to check Gemini Live.
 3. Add the **AI DJ Drive Mode** widget to your home screen (or long-press the app icon → **Drive Mode**).
-4. Before driving, tap **Start Drive** (widget, shortcut, or the **Drive** tab). A "Drive Mode is on" notification appears.
+4. Before driving, open **Home → Drive Mode** and tap **Start Drive Mode**. Grant microphone and notification access when prompted. After setup, you can also start Drive Mode from the widget or launcher shortcut directly.
 5. In the car:
-   - Press **⏮** on the steering wheel (or the 🎙 **Talk to DJ** button in Android Auto), speak, then pause or press ⏮ again.
+   - Press **⏮** on the steering wheel or tap **Talk to DJ** in Android Auto. Speak, then pause or press the same control again to send. In the phone app, **Talk to DJ** is also available on Now Playing.
    - Or just say **"Hey DJ, skip"**, **"Hey DJ, play some 90s hip hop"**, **"Hey DJ"** (then talk).
    - The Android Auto now-playing screen shows *Listening… / Thinking… / the DJ's reply*.
    - Android Auto's 🔍 search also steers the DJ.
