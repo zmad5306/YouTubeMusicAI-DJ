@@ -270,72 +270,28 @@ private fun NowPlayingWidescreenContent(
                     .fillMaxHeight(),
                 verticalArrangement = Arrangement.SpaceEvenly,
             ) {
-                // Active station context & live thinking banner
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Row(
-                            modifier = Modifier.weight(1f),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        ) {
-                            Text(
-                                text = "AI RADIO • ${live.stationTitle.uppercase()}",
-                                style = MaterialTheme.typography.labelLarge,
-                                color = YtmColors.TextSecondary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f, fill = false),
-                            )
-                            if (live.isBuffering || live.statusBanner != null || live.isThinking) {
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f, fill = false)
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Color.White.copy(alpha = 0.09f))
-                                        .border(1.dp, YtmColors.Hairline, RoundedCornerShape(50))
-                                        .padding(horizontal = 14.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    if (live.isBuffering || live.isThinking) {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(14.dp),
-                                            strokeWidth = 2.dp,
-                                            color = YtmColors.Crimson,
-                                        )
-                                    } else {
-                                        Icon(
-                                            imageVector = Icons.Default.AutoAwesome,
-                                            contentDescription = null,
-                                            tint = YtmColors.CrimsonGlow,
-                                            modifier = Modifier.size(14.dp),
-                                        )
-                                    }
-                                    Text(
-                                        text = if (live.isBuffering) "Buffering audio…" else live.statusBanner ?: "Curating next tracks...",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = YtmColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
-                            }
-                        }
-                        navigationActions()
-                    }
-                    live.activeVibe?.let { vibe ->
-                        Text(
-                            text = "${vibe.summary} • Energy ${vibe.energy}/10 • ${vibe.tempoFeel}",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = YtmColors.TextTertiary,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                val headerText = when {
+                    live.isBuffering -> "Buffering audio…"
+                    live.isListeningForVoice -> "Listening…"
+                    live.isThinking -> "Thinking…"
+                    else -> live.statusBanner
+                        ?.takeUnless { it.isBlank() || it == live.activeVibe?.summary }
+                        ?: live.stationTitle
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(
+                        text = headerText,
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = YtmColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    navigationActions()
                 }
 
                 // Track Title + Artist + Car-Sized Love & Save buttons
@@ -1064,7 +1020,7 @@ private fun NowPlayingScreenPreview() {
 private fun NowPlayingCarPreview() {
     YtmAiDjTheme {
         NowPlayingScreen(
-            live = previewLiveState,
+            live = previewLiveState.copy(statusBanner = previewLiveState.activeVibe?.summary),
             progress = PlaybackProgress(positionMs = 94_000L, durationMs = 243_000L),
             onTogglePlayPause = {},
             onSkipPrevious = {},
