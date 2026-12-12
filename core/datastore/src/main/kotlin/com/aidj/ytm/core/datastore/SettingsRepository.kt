@@ -11,6 +11,8 @@ import com.aidj.ytm.core.model.AppSettings
 import com.aidj.ytm.core.model.DjPersonaPreset
 import com.aidj.ytm.core.model.DjTalkFrequency
 import com.aidj.ytm.core.model.MicSourcePreference
+import com.aidj.ytm.core.model.PreviousButtonAction
+import com.aidj.ytm.core.model.WakeWordSensitivity
 import dagger.Binds
 import dagger.Module
 import dagger.hilt.InstallIn
@@ -42,6 +44,12 @@ class SettingsRepository @Inject constructor(
         val micSource = prefs[KEY_MIC_SOURCE]
             ?.let { runCatching { MicSourcePreference.valueOf(it) }.getOrNull() }
             ?: MicSourcePreference.AUTO
+        val previousAction = prefs[KEY_PREVIOUS_BUTTON_ACTION]
+            ?.let { runCatching { PreviousButtonAction.valueOf(it) }.getOrNull() }
+            ?: PreviousButtonAction.TALK_TO_DJ
+        val wakeSensitivity = prefs[KEY_WAKE_WORD_SENSITIVITY]
+            ?.let { runCatching { WakeWordSensitivity.valueOf(it) }.getOrNull() }
+            ?: WakeWordSensitivity.MEDIUM
 
         AppSettings(
             geminiDirectorModel = prefs[KEY_DIRECTOR_MODEL] ?: AppSettings.DEFAULT_DIRECTOR_MODEL,
@@ -52,6 +60,11 @@ class SettingsRepository @Inject constructor(
             syncLikesToYtm = prefs[KEY_SYNC_LIKES_TO_YTM] ?: true,
             micSource = micSource,
             ttsVoiceName = prefs[KEY_TTS_VOICE_NAME] ?: persona.defaultVoice,
+            previousButtonAction = previousAction,
+            wakeWordEnabled = prefs[KEY_WAKE_WORD_ENABLED] ?: true,
+            wakeWordSensitivity = wakeSensitivity,
+            liveVoiceEnabled = prefs[KEY_LIVE_VOICE_ENABLED] ?: true,
+            geminiLiveModel = prefs[KEY_LIVE_MODEL] ?: AppSettings.DEFAULT_LIVE_MODEL,
         )
     }
 
@@ -84,12 +97,32 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { it[KEY_SYNC_LIKES_TO_YTM] = enabled }
     }
 
-    suspend fun setMicSource(preference: MicSourcePreference) {
-        dataStore.edit { it[KEY_MIC_SOURCE] = preference.name }
+    suspend fun setMicSource(source: MicSourcePreference) {
+        dataStore.edit { it[KEY_MIC_SOURCE] = source.name }
     }
 
     suspend fun setTtsVoiceName(voiceName: String) {
         dataStore.edit { it[KEY_TTS_VOICE_NAME] = voiceName.trim() }
+    }
+
+    suspend fun setPreviousButtonAction(action: PreviousButtonAction) {
+        dataStore.edit { it[KEY_PREVIOUS_BUTTON_ACTION] = action.name }
+    }
+
+    suspend fun setWakeWordEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_WAKE_WORD_ENABLED] = enabled }
+    }
+
+    suspend fun setWakeWordSensitivity(sensitivity: WakeWordSensitivity) {
+        dataStore.edit { it[KEY_WAKE_WORD_SENSITIVITY] = sensitivity.name }
+    }
+
+    suspend fun setLiveVoiceEnabled(enabled: Boolean) {
+        dataStore.edit { it[KEY_LIVE_VOICE_ENABLED] = enabled }
+    }
+
+    suspend fun setLiveModel(modelId: String) {
+        dataStore.edit { it[KEY_LIVE_MODEL] = modelId.trim().ifEmpty { AppSettings.DEFAULT_LIVE_MODEL } }
     }
 
     private companion object {
@@ -101,6 +134,11 @@ class SettingsRepository @Inject constructor(
         val KEY_SYNC_LIKES_TO_YTM = booleanPreferencesKey("sync_likes_to_ytm")
         val KEY_MIC_SOURCE = stringPreferencesKey("mic_source_preference")
         val KEY_TTS_VOICE_NAME = stringPreferencesKey("tts_voice_name")
+        val KEY_PREVIOUS_BUTTON_ACTION = stringPreferencesKey("previous_button_action")
+        val KEY_WAKE_WORD_ENABLED = booleanPreferencesKey("wake_word_enabled")
+        val KEY_WAKE_WORD_SENSITIVITY = stringPreferencesKey("wake_word_sensitivity")
+        val KEY_LIVE_VOICE_ENABLED = booleanPreferencesKey("live_voice_enabled")
+        val KEY_LIVE_MODEL = stringPreferencesKey("gemini_live_model")
     }
 }
 

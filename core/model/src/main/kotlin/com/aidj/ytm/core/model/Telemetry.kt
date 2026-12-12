@@ -77,9 +77,20 @@ data class AppSettings(
     val syncLikesToYtm: Boolean = true,
     val micSource: MicSourcePreference = MicSourcePreference.AUTO,
     val ttsVoiceName: String = DjPersonaPreset.LATE_NIGHT_FM.defaultVoice,
+    val previousButtonAction: PreviousButtonAction = PreviousButtonAction.TALK_TO_DJ,
+    val wakeWordEnabled: Boolean = true,
+    val wakeWordSensitivity: WakeWordSensitivity = WakeWordSensitivity.MEDIUM,
+    val liveVoiceEnabled: Boolean = true,
+    val geminiLiveModel: String = DEFAULT_LIVE_MODEL,
 ) {
     companion object {
         const val DEFAULT_DIRECTOR_MODEL = "gemini-3.8-flash"
         const val DEFAULT_TTS_MODEL = "gemini-3.8-flash-lite-tts"
+        const val DEFAULT_LIVE_MODEL = "gemini-4-live"
+        val SUGGESTED_LIVE_MODELS = listOf(
+            "gemini-4-live",
+            "gemini-3.8-live",
+            "gemini-3.1-flash-live-preview",
+        )
     }
 }

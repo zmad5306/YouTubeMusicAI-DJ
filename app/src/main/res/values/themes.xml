@@ -1,4 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.AiDj" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.AiDj" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#FF0033</item>
+        <item name="android:colorPrimaryDark">#030303</item>
+        <item name="android:colorAccent">#FF0033</item>
+        <item name="android:windowBackground">#030303</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
+
+    <style name="Theme.AiDj.Car" parent="android:Theme.Material.NoActionBar">
+        <item name="android:colorPrimary">#FF0033</item>
+        <item name="android:colorPrimaryDark">#030303</item>
+        <item name="android:colorAccent">#FF0033</item>
+    </style>
 </resources>

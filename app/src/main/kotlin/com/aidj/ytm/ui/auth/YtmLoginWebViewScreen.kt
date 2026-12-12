@@ -16,9 +16,12 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.viewinterop.AndroidView
+import com.aidj.ytm.ui.theme.YtmColors
 
 private const val YTM_LOGIN_URL =
     "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmusic.youtube.com%2F"
@@ -32,9 +35,15 @@ fun YtmLoginWebViewScreen(
     onDismiss: () -> Unit,
 ) {
     Scaffold(
+        containerColor = YtmColors.Background,
         topBar = {
             TopAppBar(
                 title = { Text("Sign in to YouTube Music") },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = YtmColors.Surface,
+                    titleContentColor = Color.White,
+                    navigationIconContentColor = Color.White,
+                ),
                 navigationIcon = {
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")

@@ -1,4 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">YouTube Music AI DJ</string>
+    <string name="app_name">AI DJ</string>
+    <string name="drive_widget_label">AI DJ Drive Mode</string>
+    <string name="drive_widget_description">One tap to start Drive Mode (hands-free DJ voice) and the radio.</string>
+    <string name="drive_widget_start">Start Drive</string>
+    <string name="drive_widget_talk">Talk to DJ</string>
+    <string name="shortcut_drive_short">Drive Mode</string>
+    <string name="shortcut_drive_long">Start Drive Mode</string>
 </resources>
