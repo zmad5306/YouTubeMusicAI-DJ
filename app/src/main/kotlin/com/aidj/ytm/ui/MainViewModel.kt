@@ -15,6 +15,9 @@ import com.aidj.ytm.core.model.AppSettings
 import com.aidj.ytm.core.model.DjPersonaPreset
 import com.aidj.ytm.core.model.DjTalkFrequency
 import com.aidj.ytm.core.model.MicSourcePreference
+import com.aidj.ytm.core.model.PreviousButtonAction
+import com.aidj.ytm.core.model.VoiceTriggerSource
+import com.aidj.ytm.core.model.WakeWordSensitivity
 import com.aidj.ytm.core.model.QuickVibePivot
 import com.aidj.ytm.core.model.StationPreset
 import com.aidj.ytm.core.model.Track
@@ -24,8 +27,16 @@ import com.aidj.ytm.data.ytm.YouTubeMusicClient
 import com.aidj.ytm.playback.AiDjLiveState
 import com.aidj.ytm.playback.AiDjMediaLibraryService
 import com.aidj.ytm.playback.AiDjOrchestrator
+import com.aidj.ytm.playback.voice.DriveModeController
+import com.aidj.ytm.playback.voice.DriveModeUiState
+import com.aidj.ytm.playback.voice.VoiceTurnCoordinator
+import com.aidj.ytm.playback.voice.VoiceTurnState
+import com.aidj.ytm.playback.voice.WakeListenerStatus
+import com.aidj.ytm.playback.voice.WakeModelState
+import com.aidj.ytm.playback.voice.WakeWordModelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -33,8 +44,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+) {
+    val fraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
 
 data class CompanionAuxState(
     val isServiceConnected: Boolean = false,
@@ -42,6 +62,7 @@ data class CompanionAuxState(
     val userPlaylists: List<YtmPlaylist> = emptyList(),
     val isSearching: Boolean = false,
     val geminiTestResult: String? = null,
+    val liveTestResult: String? = null,
     val feedbackMessage: String? = null,
 )
 
@@ -53,7 +74,10 @@ class MainViewModel @Inject constructor(
     private val ytmClient: YouTubeMusicClient,
     private val geminiDirector: GeminiDirectorClient,
     private val orchestrator: AiDjOrchestrator,
-    private val savedStationDao: SavedStationDao,
+    savedStationDao: SavedStationDao,
+    private val voiceCoordinator: VoiceTurnCoordinator,
+    private val driveModeController: DriveModeController,
+    private val wakeModelManager: WakeWordModelManager,
 ) : ViewModel() {
 
     val hasGeminiKey: StateFlow<Boolean> = credentialsStore.hasGeminiApiKey
@@ -70,14 +94,39 @@ class MainViewModel @Inject constructor(
 
     val liveState: StateFlow<AiDjLiveState> = orchestrator.liveState
 
+    val driveMode: StateFlow<DriveModeUiState> = driveModeController.state
+    val voiceTurn: StateFlow<VoiceTurnState> = voiceCoordinator.turnState
+    val wakeStatus: StateFlow<WakeListenerStatus> = voiceCoordinator.wakeStatus
+    val wakeModelState: StateFlow<WakeModelState> = wakeModelManager.state
+    val micLevel: StateFlow<Float> = voiceCoordinator.micLevel
+
     private val _auxState = MutableStateFlow(CompanionAuxState())
     val auxState: StateFlow<CompanionAuxState> = _auxState.asStateFlow()
 
+    private val _playbackProgress = MutableStateFlow(PlaybackProgress())
+    val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
+
     private var mediaController: MediaController? = null
+    private var pendingPlaybackSearch: String? = null
 
     init {
         connectToPlaybackService()
+        startProgressPolling()
         refreshUserPlaylists()
+    }
+
+    private fun startProgressPolling() {
+        viewModelScope.launch {
+            while (isActive) {
+                val c = mediaController
+                if (c != null) {
+                    val duration = c.duration.takeIf { it > 0L } ?: 0L
+                    val position = c.currentPosition.coerceAtLeast(0L)
+                    _playbackProgress.value = PlaybackProgress(positionMs = position, durationMs = duration)
+                }
+                delay(500L)
+            }
+        }
     }
 
     private fun connectToPlaybackService() {
@@ -91,6 +140,8 @@ class MainViewModel @Inject constructor(
             }.onSuccess { controller ->
                 mediaController = controller
                 _auxState.update { it.copy(isServiceConnected = true) }
+                pendingPlaybackSearch?.let(orchestrator::playFromSearch)
+                pendingPlaybackSearch = null
             }.onFailure { err ->
                 _auxState.update {
                     it.copy(feedbackMessage = "Playback service error: ${err.message}")
@@ -130,9 +181,73 @@ class MainViewModel @Inject constructor(
 
     fun toggleDjVoice() = orchestrator.toggleDjVoice()
 
-    fun talkToDj() = orchestrator.handleTalkToDjButton()
+    fun talkToDj() = voiceCoordinator.onTalkTrigger(VoiceTriggerSource.PHONE_APP)
+
+    // --- Drive Mode & hands-free voice ---
+
+    fun startDriveMode() = driveModeController.start()
+
+    fun stopDriveMode() = driveModeController.stop()
+
+    fun downloadWakeModel() {
+        viewModelScope.launch {
+            if (!wakeModelManager.ensureModel()) {
+                _auxState.update { it.copy(feedbackMessage = "Wake-word model download failed. Check your connection.") }
+            } else if (driveModeController.isActive) {
+                // Restart Drive Mode listeners so the freshly downloaded model is used
+                voiceCoordinator.onDriveModeStarted()
+            }
+        }
+    }
+
+    fun deleteWakeModel() = wakeModelManager.deleteModel()
+
+    fun setMicSource(source: MicSourcePreference) {
+        viewModelScope.launch { settingsRepository.setMicSource(source) }
+    }
+
+    fun setPreviousButtonAction(action: PreviousButtonAction) {
+        viewModelScope.launch { settingsRepository.setPreviousButtonAction(action) }
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setWakeWordEnabled(enabled) }
+    }
+
+    fun setWakeWordSensitivity(sensitivity: WakeWordSensitivity) {
+        viewModelScope.launch { settingsRepository.setWakeWordSensitivity(sensitivity) }
+    }
+
+    fun setLiveVoiceEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveVoiceEnabled(enabled) }
+    }
+
+    fun setLiveModel(modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            settingsRepository.setLiveModel(clean)
+            _auxState.update { it.copy(feedbackMessage = "Live DJ model set to $clean.", liveTestResult = null) }
+        }
+    }
+
+    fun testLiveVoice() {
+        viewModelScope.launch {
+            _auxState.update { it.copy(liveTestResult = "Connecting to Gemini Live…") }
+            val result = runCatching { voiceCoordinator.testLiveVoice() }.getOrElse { "Live test failed: ${it.message}" }
+            _auxState.update { it.copy(liveTestResult = result) }
+        }
+    }
 
     fun steerWithText(prompt: String) = orchestrator.steerWithText(prompt)
+
+    fun playFromSearch(query: String) {
+        if (mediaController == null) {
+            pendingPlaybackSearch = query
+        } else {
+            orchestrator.playFromSearch(query)
+        }
+    }
 
     fun saveCurrentVibeAsStation() = orchestrator.saveCurrentVibeAsStation()
 
@@ -140,15 +255,21 @@ class MainViewModel @Inject constructor(
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
-        if (controller.isPlaying) controller.pause() else controller.play()
+        if (controller.playWhenReady) controller.pause() else controller.play()
     }
 
-    fun skipPrevious() {
-        mediaController?.seekToPrevious()
-    }
+    /** Phone UI ⏮ always means "previous" (the car's ⏮ may be mapped to Talk to DJ). */
+    fun skipPrevious() = orchestrator.seekToPreviousDirect()
 
     fun skipNext() {
         mediaController?.seekToNext()
+    }
+
+    fun seekTo(positionMs: Long) {
+        val controller = mediaController ?: return
+        val clamped = positionMs.coerceAtLeast(0L)
+        controller.seekTo(clamped)
+        _playbackProgress.update { it.copy(positionMs = clamped) }
     }
 
     // --- YTM & Gemini Account / Settings ---
@@ -248,10 +369,6 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setSyncLikesToYtm(enabled) }
     }
 
-    fun setMicSource(preference: MicSourcePreference) {
-        viewModelScope.launch { settingsRepository.setMicSource(preference) }
-    }
-
     fun updateModels(directorModel: String, ttsModel: String) {
         viewModelScope.launch {
             settingsRepository.setDirectorModel(directorModel)
@@ -263,6 +380,5 @@ class MainViewModel @Inject constructor(
     override fun onCleared() {
         mediaController?.release()
         mediaController = null
-        super.onCleared()
     }
 }

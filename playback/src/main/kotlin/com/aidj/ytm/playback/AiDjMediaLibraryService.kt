@@ -1,21 +1,40 @@
 package com.aidj.ytm.playback
 
+import android.app.PendingIntent
+import android.app.SearchManager
+import android.content.Intent
+import android.os.BadParcelableException
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Log
+import android.view.KeyEvent
+import androidx.annotation.DrawableRes
 import androidx.annotation.OptIn
+import androidx.core.content.IntentCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.CommandButton
 import androidx.media3.session.LibraryResult
+import androidx.media3.session.MediaConstants
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.aidj.ytm.core.database.SavedStationDao
+import com.aidj.ytm.core.datastore.SettingsRepository
+import com.aidj.ytm.core.model.PreviousButtonAction
+import com.aidj.ytm.core.model.VoiceTriggerSource
+import com.aidj.ytm.playback.voice.VoiceTurnCoordinator
+import com.aidj.ytm.playback.voice.VoiceTurnState
 import com.aidj.ytm.core.model.BuiltInCatalog
 import com.aidj.ytm.core.model.StationPreset
 import com.aidj.ytm.data.ytm.YouTubeMusicClient
@@ -28,6 +47,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import javax.inject.Inject
 import javax.inject.Named
@@ -47,6 +67,17 @@ class AiDjMediaLibraryService : MediaLibraryService() {
 
     @Inject
     lateinit var savedStationDao: SavedStationDao
+
+    @Inject
+    lateinit var voiceCoordinator: VoiceTurnCoordinator
+
+    @Inject
+    lateinit var settingsRepository: SettingsRepository
+
+    @Volatile
+    private var previousButtonAction: PreviousButtonAction = PreviousButtonAction.TALK_TO_DJ
+
+    private var sessionPlayer: DjSessionPlayer? = null
 
     @Inject
     @Named("ytmOkHttpClient")
@@ -69,51 +100,116 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
 
+        // Avoid playing a few seconds at a time when the audio stream can't keep up.
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMsForStreaming(
+                /* minBufferMs = */ 30_000,
+                /* maxBufferMs = */ 60_000,
+                /* bufferForPlaybackMs = */ 3_000,
+                /* bufferForPlaybackAfterRebufferMs = */ 6_000,
+            )
+            .build()
         val exoPlayer = ExoPlayer.Builder(this)
+            .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .setAudioAttributes(audioAttributes, /* handleAudioFocus = */ true)
             .setHandleAudioBecomingNoisy(true)
             .build()
 
         player = exoPlayer
-        val session = MediaLibrarySession.Builder(this, exoPlayer, LibrarySessionCallback())
+        // The session sees a forwarding player that repurposes ⏮ and shows voice feedback;
+        // the orchestrator keeps controlling the real ExoPlayer.
+        val forwardingPlayer = DjSessionPlayer(
+            player = exoPlayer,
+            previousAction = { previousButtonAction },
+            isListening = { voiceCoordinator.isListening },
+            overlay = { voiceOverlayFor(voiceCoordinator.turnState.value) },
+            onStartVoiceTurn = { voiceCoordinator.onTalkTrigger(VoiceTriggerSource.PREVIOUS_BUTTON) },
+            onSubmitVoiceTurn = { voiceCoordinator.submitListening() },
+        )
+        sessionPlayer = forwardingPlayer
+        val sessionExtras = Bundle().apply {
+            putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_NEXT, true)
+            putBoolean(MediaConstants.EXTRAS_KEY_SLOT_RESERVATION_SEEK_TO_PREV, true)
+        }
+        val sessionBuilder = MediaLibrarySession.Builder(this, forwardingPlayer, LibrarySessionCallback())
             .setId(SESSION_ID)
-            .setMediaButtonPreferences(buildCustomButtons(djVoiceEnabled = true))
-            .build()
+            .setExtras(sessionExtras)
+            // Gemini briefly takes audio focus while listening. Keep Pause available until
+            // a real pause command clears the user's intent to play.
+            .setShowPlayButtonIfPlaybackIsSuppressed(false)
+            .setMediaButtonPreferences(currentCustomButtons())
+        buildSessionActivityPendingIntent()?.let(sessionBuilder::setSessionActivity)
+        val session = sessionBuilder.build()
         mediaLibrarySession = session
+
+        serviceScope.launch {
+            settingsRepository.settings.collect { previousButtonAction = it.previousButtonAction }
+        }
+        serviceScope.launch {
+            voiceCoordinator.turnState.collect { sessionPlayer?.refresh() }
+        }
 
         orchestrator.attachPlayer(
             player = exoPlayer,
             onButtonsChanged = {
-                serviceScope.launchOnMain {
-                    val enabled = orchestrator.liveState.value.djVoiceEnabled
-                    mediaLibrarySession?.setMediaButtonPreferences(buildCustomButtons(enabled))
+                postOnMain {
+                    mediaLibrarySession?.setMediaButtonPreferences(currentCustomButtons())
                 }
             },
             onBrowseChanged = { parentId, itemCount ->
-                serviceScope.launchOnMain {
+                postOnMain {
                     mediaLibrarySession?.notifyChildrenChanged(parentId, itemCount, null)
                 }
             },
         )
     }
 
-    private fun CoroutineScope.launchOnMain(block: () -> Unit) {
-        kotlinx.coroutines.CoroutineScope(coroutineContext).run {
-            android.os.Handler(android.os.Looper.getMainLooper()).post(block)
-        }
+    private fun postOnMain(block: () -> Unit) {
+        Handler(Looper.getMainLooper()).post(block)
     }
 
-    private fun buildCustomButtons(djVoiceEnabled: Boolean): List<CommandButton> = listOf(
+    private fun voiceOverlayFor(state: VoiceTurnState): VoiceOverlay? = when (state) {
+        VoiceTurnState.Idle -> null
+        VoiceTurnState.Listening -> VoiceOverlay("🎙 Listening…", "Speak now • press ⏮ again to send")
+        VoiceTurnState.Thinking -> VoiceOverlay("💭 Thinking…", "AI DJ")
+        is VoiceTurnState.Speaking -> VoiceOverlay("🎙 AI DJ", state.text.ifBlank { "…" }.take(90))
+    }
+
+    private fun buildSessionActivityPendingIntent(): PendingIntent? {
+        val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+        } ?: return null
+        return PendingIntent.getActivity(
+            this,
+            0,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    private fun currentCustomButtons(): List<CommandButton> {
+        val state = orchestrator.liveState.value
+        return buildCustomButtons(
+            djVoiceEnabled = state.djVoiceEnabled,
+            isCurrentTrackLoved = state.isCurrentTrackLoved,
+        )
+    }
+
+    private fun buildCustomButtons(
+        djVoiceEnabled: Boolean,
+        isCurrentTrackLoved: Boolean,
+    ): List<CommandButton> = listOf(
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setDisplayName("Talk to DJ")
             .setCustomIconResId(R.drawable.ic_dj_mic)
             .setSessionCommand(SessionCommand(ACTION_TALK_TO_DJ, Bundle.EMPTY))
-            .setSlots(CommandButton.SLOT_OVERFLOW, CommandButton.SLOT_FORWARD_SECONDARY)
+            // Primary car slot next to ⏭ so it's one glance-free tap away
+            .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
             .build(),
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
-            .setDisplayName("Jamming / Love")
-            .setCustomIconResId(R.drawable.ic_dj_love)
+            .setDisplayName(if (isCurrentTrackLoved) "Loved" else "Like Track")
+            .setCustomIconResId(if (isCurrentTrackLoved) R.drawable.ic_dj_love else R.drawable.ic_dj_love_outline)
             .setSessionCommand(SessionCommand(ACTION_LOVE_TRACK, Bundle.EMPTY))
             .setSlots(CommandButton.SLOT_BACK_SECONDARY, CommandButton.SLOT_OVERFLOW)
             .build(),
@@ -137,6 +233,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
     override fun onDestroy() {
         player?.let { orchestrator.detachPlayer(it) }
         mediaLibrarySession?.release()
+        sessionPlayer = null
         mediaLibrarySession = null
         player?.release()
         player = null
@@ -145,6 +242,32 @@ class AiDjMediaLibraryService : MediaLibraryService() {
     }
 
     private inner class LibrarySessionCallback : MediaLibrarySession.Callback {
+        override fun onMediaButtonEvent(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            intent: Intent,
+        ): Boolean {
+            val key = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+            if (key?.action == KeyEvent.ACTION_DOWN && key.keyCode in setOf(
+                    KeyEvent.KEYCODE_MEDIA_PLAY,
+                    KeyEvent.KEYCODE_MEDIA_PAUSE,
+                    KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                )
+            ) {
+                Log.d("AiDjMediaControl", "${KeyEvent.keyCodeToString(key.keyCode)} from ${controllerInfo.packageName}")
+            }
+            return false // Media3 handles the key.
+        }
+
+        override fun onPlayerInteractionFinished(
+            session: MediaSession,
+            controllerInfo: MediaSession.ControllerInfo,
+            playerCommands: Player.Commands,
+        ) {
+            if (playerCommands.contains(Player.COMMAND_PLAY_PAUSE)) {
+                Log.d("AiDjMediaControl", "playWhenReady=${session.player.playWhenReady} after ${controllerInfo.packageName}")
+            }
+        }
 
         override fun onConnect(
             session: MediaSession,
@@ -157,11 +280,9 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                 .add(SessionCommand(ACTION_PIVOT_VIBE, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_TOGGLE_DJ_VOICE, Bundle.EMPTY))
                 .build()
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                 .setAvailableSessionCommands(sessionCommands)
-                .setMediaButtonPreferences(
-                    buildCustomButtons(orchestrator.liveState.value.djVoiceEnabled),
-                )
+                .setMediaButtonPreferences(currentCustomButtons())
                 .build()
         }
 
@@ -170,18 +291,37 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             browser: MediaSession.ControllerInfo,
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<MediaItem>> {
+            val rootExtras = Bundle().apply {
+                params?.extras?.let { putAll(it) }
+                putBoolean(EXTRA_SEARCH_SUPPORTED, true)
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+                )
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+                )
+            }
+            val rootParams = LibraryParams.Builder()
+                .setExtras(rootExtras)
+                .setOffline(params?.isOffline ?: false)
+                .setRecent(params?.isRecent ?: false)
+                .setSuggested(params?.isSuggested ?: false)
+                .build()
+
             val rootItem = MediaItem.Builder()
                 .setMediaId(ROOT_ID)
                 .setMediaMetadata(
                     MediaMetadata.Builder()
-                        .setTitle("YouTube Music AI DJ")
+                        .setTitle("YT Music AI DJ")
                         .setIsBrowsable(true)
                         .setIsPlayable(false)
                         .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
                         .build(),
                 )
                 .build()
-            return Futures.immediateFuture(LibraryResult.ofItem(rootItem, params))
+            return Futures.immediateFuture(LibraryResult.ofItem(rootItem, rootParams))
         }
 
         override fun onGetChildren(
@@ -212,7 +352,6 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             serviceScope.future {
                 val first = mediaItems.firstOrNull()
                 if (first != null && handleVirtualMediaItemSelection(first)) {
-                    // Orchestrator drives queue & playback directly
                     return@future mutableListOf()
                 }
                 val resolved = mediaItems.mapNotNull { item ->
@@ -236,15 +375,29 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         ): ListenableFuture<MediaSession.MediaItemsWithStartPosition> =
             serviceScope.future {
                 val first = mediaItems.firstOrNull()
-                val searchQuery = first?.requestMetadata?.searchQuery
-                if (!searchQuery.isNullOrBlank()) {
-                    // Google Assistant "Hey Google, play [vibe] on AI DJ"
-                    orchestrator.steerWithText(searchQuery)
-                    return@future MediaSession.MediaItemsWithStartPosition(
-                        emptyList(),
-                        C.INDEX_UNSET,
-                        C.TIME_UNSET,
+                val searchQuery = first?.let { item ->
+                    val extras = item.requestMetadata.extras
+                    resolveMediaSearchQuery(
+                        searchQuery = item.requestMetadata.searchQuery,
+                        mediaId = item.mediaId,
+                        extraLookup = { key ->
+                            try {
+                                extras?.getString(key)
+                            } catch (_: BadParcelableException) {
+                                null
+                            }
+                        },
                     )
+                }
+                if (searchQuery != null) {
+                    Log.d("AiDjMediaControl", "Playback search via media session from ${controller.packageName}")
+                    if (searchQuery.isBlank()) {
+                        val current = currentQueue()
+                        if (current.mediaItems.isNotEmpty()) return@future current
+                    }
+                    val items = orchestrator.resolvePlaybackSearch(searchQuery)
+                    check(items.isNotEmpty()) { "No playable results for media search" }
+                    return@future MediaSession.MediaItemsWithStartPosition(items, 0, C.TIME_UNSET)
                 }
                 if (first != null && handleVirtualMediaItemSelection(first)) {
                     return@future MediaSession.MediaItemsWithStartPosition(
@@ -274,19 +427,18 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                 if (isForPlayback) {
                     orchestrator.resumeOrStartDefaultStation()
                 }
-                val currentPlayer = player
-                val currentItems = buildList {
-                    if (currentPlayer != null) {
-                        for (i in 0 until currentPlayer.mediaItemCount) {
-                            add(currentPlayer.getMediaItemAt(i))
-                        }
-                    }
-                }
-                val idx = currentPlayer?.currentMediaItemIndex?.takeIf { it in currentItems.indices }
-                    ?: C.INDEX_UNSET
-                val pos = currentPlayer?.currentPosition?.takeIf { idx != C.INDEX_UNSET } ?: C.TIME_UNSET
-                MediaSession.MediaItemsWithStartPosition(currentItems, idx, pos)
+                currentQueue()
             }
+
+        private fun currentQueue(): MediaSession.MediaItemsWithStartPosition {
+            val currentPlayer = player
+            val items = currentPlayer?.let { p -> List(p.mediaItemCount) { p.getMediaItemAt(it) } }.orEmpty()
+            val index = currentPlayer?.currentMediaItemIndex?.takeIf { it in items.indices }
+                ?: C.INDEX_UNSET
+            val position = currentPlayer?.currentPosition?.takeIf { index != C.INDEX_UNSET }
+                ?: C.TIME_UNSET
+            return MediaSession.MediaItemsWithStartPosition(items, index, position)
+        }
 
         override fun onSearch(
             session: MediaLibrarySession,
@@ -295,7 +447,6 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<Void>> =
             serviceScope.future {
-                // Expose 1 synthetic AI DJ steering item + matching YTM tracks so Assistant works naturally
                 val tracks = runCatching { ytmClient.searchSongs(query, limit = 8) }
                     .getOrDefault(emptyList())
                 session.notifySearchResultChanged(browser, query, tracks.size + 1, params)
@@ -317,15 +468,33 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                         MediaMetadata.Builder()
                             .setTitle("Steer AI DJ: \"$query\"")
                             .setSubtitle("Start or steer your AI radio station")
+                            .setArtworkUri(
+                                ArtworkContentProvider.cardUri(
+                                    this@AiDjMediaLibraryService,
+                                    ArtworkContentProvider.CARD_VOICE_STEER,
+                                ),
+                            )
                             .setIsBrowsable(false)
                             .setIsPlayable(true)
                             .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
+                            .setExtras(groupExtras("AI DJ Voice Steer"))
                             .build(),
                     )
                     .build()
                 val tracks = runCatching { ytmClient.searchSongs(query, limit = pageSize.coerceAtLeast(8)) }
                     .getOrDefault(emptyList())
-                    .map { MediaItemMapper.fromTrack(it) }
+                    .map { track ->
+                        val base = MediaItemMapper.fromTrack(track, context = this@AiDjMediaLibraryService)
+                        val mergedExtras = Bundle().apply {
+                            base.mediaMetadata.extras?.let { putAll(it) }
+                            putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, "Songs")
+                        }
+                        base.buildUpon()
+                            .setMediaMetadata(
+                                base.mediaMetadata.buildUpon().setExtras(mergedExtras).build(),
+                            )
+                            .build()
+                    }
                 LibraryResult.ofItemList(ImmutableList.copyOf(listOf(steerItem) + tracks), params)
             }
 
@@ -336,7 +505,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             args: Bundle,
         ): ListenableFuture<SessionResult> {
             when (customCommand.customAction) {
-                ACTION_TALK_TO_DJ -> orchestrator.handleTalkToDjButton()
+                ACTION_TALK_TO_DJ -> voiceCoordinator.onTalkTrigger(VoiceTriggerSource.CAR_BUTTON)
                 ACTION_LOVE_TRACK -> orchestrator.loveCurrentTrack()
                 ACTION_PIVOT_VIBE -> orchestrator.triggerManualPivot()
                 ACTION_TOGGLE_DJ_VOICE -> orchestrator.toggleDjVoice()
@@ -392,66 +561,128 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         }
 
         private fun buildRootTabs(): List<MediaItem> = listOf(
-            browsableTab(TAB_STATIONS, "AI Stations"),
-            browsableTab(TAB_PIVOTS, "Quick Vibe Pivots"),
-            browsableTab(TAB_LIBRARY, "YTM Library Seeds"),
-            browsableTab(TAB_UP_NEXT, "Up Next"),
+            browsableTab(
+                id = TAB_STATIONS,
+                title = "Home",
+                iconRes = R.drawable.ic_tab_home,
+                playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+            ),
+            browsableTab(
+                id = TAB_PIVOTS,
+                title = "Vibes",
+                iconRes = R.drawable.ic_tab_vibes,
+                playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+            ),
+            browsableTab(
+                id = TAB_LIBRARY,
+                title = "Library",
+                iconRes = R.drawable.ic_tab_library,
+                playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+            ),
+            browsableTab(
+                id = TAB_UP_NEXT,
+                title = "Up Next",
+                iconRes = R.drawable.ic_tab_queue,
+                playableStyle = MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_LIST_ITEM,
+            ),
         )
 
         private suspend fun buildStationsList(): List<MediaItem> {
+            val ctx = this@AiDjMediaLibraryService
+            val items = mutableListOf<MediaItem>()
+
+            BuiltInCatalog.defaultStations.forEach { station ->
+                val cardKey = ArtworkContentProvider.cardKeyForStation(station.id)
+                items.add(
+                    MediaItem.Builder()
+                        .setMediaId("$PREFIX_STATION${station.id}")
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(station.title)
+                                .setSubtitle(station.subtitle)
+                                .setArtworkUri(ArtworkContentProvider.cardUri(ctx, cardKey))
+                                .setIsBrowsable(false)
+                                .setIsPlayable(true)
+                                .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
+                                .setExtras(groupExtras("AI Radio Stations"))
+                                .build(),
+                        )
+                        .build(),
+                )
+            }
+
             val saved = runCatching { savedStationDao.getAll() }.getOrDefault(emptyList())
-            val all = BuiltInCatalog.defaultStations + saved.map {
-                StationPreset(it.id, it.title, it.subtitle, it.seedPrompt, isPersonalSeed = true)
+            saved.forEach { station ->
+                val cardKey = ArtworkContentProvider.cardKeyForStation(station.id, isPersonalSaved = true)
+                items.add(
+                    MediaItem.Builder()
+                        .setMediaId("$PREFIX_STATION${station.id}")
+                        .setMediaMetadata(
+                            MediaMetadata.Builder()
+                                .setTitle(station.title)
+                                .setSubtitle(station.subtitle)
+                                .setArtworkUri(ArtworkContentProvider.cardUri(ctx, cardKey))
+                                .setIsBrowsable(false)
+                                .setIsPlayable(true)
+                                .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
+                                .setExtras(groupExtras("Your Saved Vibes"))
+                                .build(),
+                        )
+                        .build(),
+                )
             }
-            return all.map { station ->
-                MediaItem.Builder()
-                    .setMediaId("$PREFIX_STATION${station.id}")
-                    .setMediaMetadata(
-                        MediaMetadata.Builder()
-                            .setTitle(station.title)
-                            .setSubtitle(station.subtitle)
-                            .setIsBrowsable(false)
-                            .setIsPlayable(true)
-                            .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
-                            .build(),
-                    )
-                    .build()
-            }
+
+            return items
         }
 
-        private fun buildQuickPivotsList(): List<MediaItem> =
-            BuiltInCatalog.quickVibePivots.map { pivot ->
+        private fun buildQuickPivotsList(): List<MediaItem> {
+            val ctx = this@AiDjMediaLibraryService
+            return BuiltInCatalog.quickVibePivots.map { pivot ->
+                val cardKey = ArtworkContentProvider.cardKeyForPivot(pivot.id)
                 MediaItem.Builder()
                     .setMediaId("$PREFIX_PIVOT${pivot.id}")
                     .setMediaMetadata(
                         MediaMetadata.Builder()
                             .setTitle(pivot.title)
                             .setSubtitle(pivot.subtitle)
+                            .setArtworkUri(ArtworkContentProvider.cardUri(ctx, cardKey))
                             .setIsBrowsable(false)
                             .setIsPlayable(true)
                             .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
+                            .setExtras(groupExtras("Shift the Mood"))
                             .build(),
                     )
                     .build()
             }
+        }
 
         private suspend fun buildYtmLibrarySeedsList(): List<MediaItem> {
+            val ctx = this@AiDjMediaLibraryService
             val items = mutableListOf(
                 MediaItem.Builder()
                     .setMediaId(ID_LIKED_SONGS_RADIO)
                     .setMediaMetadata(
                         MediaMetadata.Builder()
                             .setTitle("Liked Songs AI Radio")
-                            .setSubtitle("Anchored on your YouTube Music Thumbs-Up tracks")
+                            .setSubtitle("Your YouTube Music Likes & smart blends")
+                            .setArtworkUri(
+                                ArtworkContentProvider.cardUri(ctx, ArtworkContentProvider.CARD_LIKED_SONGS),
+                            )
                             .setIsBrowsable(false)
                             .setIsPlayable(true)
                             .setMediaType(MediaMetadata.MEDIA_TYPE_RADIO_STATION)
+                            .setExtras(groupExtras("Your Mixes"))
                             .build(),
                     )
                     .build(),
             )
             val playlists = runCatching { ytmClient.getUserPlaylists(limit = 20) }.getOrDefault(emptyList())
             playlists.forEach { pl ->
+                val artUri = ArtworkContentProvider.remoteUri(
+                    context = ctx,
+                    remoteUrl = pl.artworkUrl,
+                    fallbackCardKey = ArtworkContentProvider.cardKeyForStation(pl.playlistId, isPersonalSaved = true),
+                )
                 items.add(
                     MediaItem.Builder()
                         .setMediaId("$PREFIX_YTM_PLAYLIST${pl.playlistId}")
@@ -459,9 +690,11 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                             MediaMetadata.Builder()
                                 .setTitle(pl.title)
                                 .setSubtitle(pl.subtitle ?: "Seed AI DJ from playlist")
+                                .setArtworkUri(artUri)
                                 .setIsBrowsable(false)
                                 .setIsPlayable(true)
                                 .setMediaType(MediaMetadata.MEDIA_TYPE_PLAYLIST)
+                                .setExtras(groupExtras("Your Playlists"))
                                 .build(),
                         )
                         .build(),
@@ -470,14 +703,34 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             return items
         }
 
-        private fun buildUpNextList(): List<MediaItem> =
-            orchestrator.liveState.value.upNext.map { entry ->
+        private fun buildUpNextList(): List<MediaItem> {
+            val ctx = this@AiDjMediaLibraryService
+            return orchestrator.liveState.value.upNext.map { entry ->
+                val artUri = if (entry.isDjBreak) {
+                    ArtworkContentProvider.cardUri(ctx, ArtworkContentProvider.CARD_DJ_BREAK)
+                } else {
+                    ArtworkContentProvider.remoteUri(
+                        context = ctx,
+                        remoteUrl = entry.artworkUrl,
+                        fallbackCardKey = ArtworkContentProvider.CARD_DEFAULT_TRACK,
+                    )
+                }
+                val extras = Bundle().apply {
+                    putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, "Coming Up")
+                    if (entry.isExplicit) {
+                        putLong(
+                            MediaConstants.EXTRAS_KEY_IS_EXPLICIT,
+                            MediaConstants.EXTRAS_VALUE_ATTRIBUTE_PRESENT,
+                        )
+                    }
+                }
                 MediaItem.Builder()
                     .setMediaId(entry.mediaId)
                     .setMediaMetadata(
                         MediaMetadata.Builder()
-                            .setTitle(if (entry.isDjBreak) "🎙 ${entry.title}" else entry.title)
-                            .setSubtitle(entry.subtitle)
+                            .setTitle(entry.title)
+                            .setSubtitle(if (entry.isDjBreak) "AI DJ • ${entry.subtitle}" else entry.subtitle)
+                            .setArtworkUri(artUri)
                             .setIsBrowsable(false)
                             .setIsPlayable(!entry.isDjBreak)
                             .setMediaType(
@@ -487,23 +740,46 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                                     MediaMetadata.MEDIA_TYPE_MUSIC
                                 },
                             )
+                            .setExtras(extras)
                             .build(),
                     )
                     .build()
             }
+        }
 
-        private fun browsableTab(id: String, title: String): MediaItem =
-            MediaItem.Builder()
+        private fun browsableTab(
+            id: String,
+            title: String,
+            @DrawableRes iconRes: Int,
+            playableStyle: Int,
+        ): MediaItem {
+            val extras = Bundle().apply {
+                putInt(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_PLAYABLE, playableStyle)
+                putInt(
+                    MediaConstants.EXTRAS_KEY_CONTENT_STYLE_BROWSABLE,
+                    MediaConstants.EXTRAS_VALUE_CONTENT_STYLE_GRID_ITEM,
+                )
+            }
+            return MediaItem.Builder()
                 .setMediaId(id)
                 .setMediaMetadata(
                     MediaMetadata.Builder()
                         .setTitle(title)
+                        .setArtworkUri(
+                            ArtworkContentProvider.resourceIconUri(this@AiDjMediaLibraryService, iconRes),
+                        )
                         .setIsBrowsable(true)
                         .setIsPlayable(false)
                         .setMediaType(MediaMetadata.MEDIA_TYPE_FOLDER_MIXED)
+                        .setExtras(extras)
                         .build(),
                 )
                 .build()
+        }
+
+        private fun groupExtras(groupTitle: String): Bundle = Bundle().apply {
+            putString(MediaConstants.EXTRAS_KEY_CONTENT_STYLE_GROUP_TITLE, groupTitle)
+        }
     }
 
     companion object {
@@ -524,5 +800,40 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         const val ACTION_LOVE_TRACK = "com.aidj.ytm.action.LOVE_TRACK"
         const val ACTION_PIVOT_VIBE = "com.aidj.ytm.action.PIVOT_VIBE"
         const val ACTION_TOGGLE_DJ_VOICE = "com.aidj.ytm.action.TOGGLE_DJ_VOICE"
+
+        private const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
+
+        @Suppress("DEPRECATION")
+        internal val MEDIA_SEARCH_EXTRA_KEYS: List<String> = listOf(
+            SearchManager.QUERY,
+            MediaStore.EXTRA_MEDIA_GENRE,
+            MediaStore.EXTRA_MEDIA_PLAYLIST,
+            MediaStore.EXTRA_MEDIA_TITLE,
+            MediaStore.EXTRA_MEDIA_ARTIST,
+            MediaStore.EXTRA_MEDIA_ALBUM,
+        )
+
+        internal fun resolveMediaSearchQuery(
+            searchQuery: String?,
+            mediaId: String,
+            extraLookup: (String) -> String?,
+        ): String? {
+            val trimmedQuery = searchQuery?.trim()
+            if (!trimmedQuery.isNullOrEmpty()) return trimmedQuery
+
+            if (searchQuery != null || mediaId.isBlank()) {
+                val extraQuery = MEDIA_SEARCH_EXTRA_KEYS
+                    .asSequence()
+                    .mapNotNull { key -> extraLookup(key)?.trim() }
+                    .firstOrNull { it.isNotEmpty() }
+                if (extraQuery != null) return extraQuery
+                if (searchQuery != null) return ""
+            }
+
+            return mediaId
+                .takeIf { it.startsWith(PREFIX_VOICE_STEER) }
+                ?.removePrefix(PREFIX_VOICE_STEER)
+                ?.trim()
+        }
     }
 }

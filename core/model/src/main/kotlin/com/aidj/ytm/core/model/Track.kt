@@ -25,6 +25,7 @@ data class AudioStreamInfo(
     val durationMs: Long? = null,
     val expiresAtEpochMs: Long? = null,
     val requestHeaders: Map<String, String> = emptyMap(),
+    val contentLengthBytes: Long? = null,
 ) {
     override fun toString(): String =
         "AudioStreamInfo(videoId=$videoId, mimeType=$mimeType, bitrateBps=$bitrateBps, url=<REDACTED>)"

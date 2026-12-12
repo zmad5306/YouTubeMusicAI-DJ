@@ -18,6 +18,7 @@ import java.util.UUID
 import javax.inject.Inject
 import javax.inject.Singleton
 import kotlin.coroutines.resume
+import kotlin.time.Duration.Companion.seconds
 
 @Singleton
 class DjAudioCache @Inject constructor(
@@ -85,7 +86,7 @@ class DjVoiceSynthesizer @Inject constructor(
             ?: settings.djPersona.ttsStyleDirective
 
         if (!apiKey.isNullOrBlank()) {
-            val geminiWav = withTimeoutOrNull(GEMINI_TTS_TIMEOUT_MS) {
+            val geminiWav = withTimeoutOrNull(GEMINI_TTS_TIMEOUT) {
                 runCatching {
                     geminiTtsClient.synthesizeToWav(
                         text = cleanText,
@@ -106,7 +107,7 @@ class DjVoiceSynthesizer @Inject constructor(
     }
 
     private suspend fun synthesizeWithAndroidTts(text: String): File? =
-        withTimeoutOrNull(ANDROID_TTS_TIMEOUT_MS) {
+        withTimeoutOrNull(ANDROID_TTS_TIMEOUT) {
             suspendCancellableCoroutine { cont ->
                 val outFile = audioCache.allocateClipFile(prefix = "local_dj")
                 val utteranceId = UUID.randomUUID().toString()
@@ -171,7 +172,7 @@ class DjVoiceSynthesizer @Inject constructor(
         }
 
     private companion object {
-        const val GEMINI_TTS_TIMEOUT_MS = 12_000L
-        const val ANDROID_TTS_TIMEOUT_MS = 8_000L
+        val GEMINI_TTS_TIMEOUT = 12.seconds
+        val ANDROID_TTS_TIMEOUT = 8.seconds
     }
 }
