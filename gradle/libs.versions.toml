@@ -19,6 +19,8 @@ kotlinxCoroutines = "1.11.0"
 kotlinxSerialization = "1.13.0"
 ktor = "3.6.2"
 okhttp = "5.5.1"
+vosk = "0.3.75"
+jna = "5.18.1"
 coil = "3.6.3"
 innertubex = "v0.14.0"
 
@@ -79,6 +81,8 @@ ktor-client-encoding = { module = "io.ktor:ktor-client-encoding", version.ref = 
 ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
 ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx-json", version.ref = "ktor" }
 okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+vosk-android = { module = "com.alphacephei:vosk-android", version.ref = "vosk" }
+jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 coil-compose = { module = "io.coil-kt.coil3:coil-compose", version.ref = "coil" }
 coil-network-okhttp = { module = "io.coil-kt.coil3:coil-network-okhttp", version.ref = "coil" }
 

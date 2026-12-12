@@ -16,6 +16,11 @@ import androidx.media3.session.MediaSession
 import androidx.media3.session.SessionCommand
 import androidx.media3.session.SessionResult
 import com.aidj.ytm.core.database.SavedStationDao
+import com.aidj.ytm.core.datastore.SettingsRepository
+import com.aidj.ytm.core.model.PreviousButtonAction
+import com.aidj.ytm.core.model.VoiceTriggerSource
+import com.aidj.ytm.playback.voice.VoiceTurnCoordinator
+import com.aidj.ytm.playback.voice.VoiceTurnState
 import com.aidj.ytm.core.model.BuiltInCatalog
 import com.aidj.ytm.core.model.StationPreset
 import com.aidj.ytm.data.ytm.YouTubeMusicClient
@@ -28,6 +33,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.guava.future
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import javax.inject.Inject
 import javax.inject.Named
@@ -47,6 +53,17 @@ class AiDjMediaLibraryService : MediaLibraryService() {
 
     @Inject
     lateinit var savedStationDao: SavedStationDao
+
+    @Inject
+    lateinit var voiceCoordinator: VoiceTurnCoordinator
+
+    @Inject
+    lateinit var settingsRepository: SettingsRepository
+
+    @Volatile
+    private var previousButtonAction: PreviousButtonAction = PreviousButtonAction.TALK_TO_DJ
+
+    private var sessionPlayer: DjSessionPlayer? = null
 
     @Inject
     @Named("ytmOkHttpClient")
@@ -76,11 +93,29 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             .build()
 
         player = exoPlayer
-        val session = MediaLibrarySession.Builder(this, exoPlayer, LibrarySessionCallback())
+        // The session sees a forwarding player that repurposes ⏮ and shows voice feedback;
+        // the orchestrator keeps controlling the real ExoPlayer.
+        val forwardingPlayer = DjSessionPlayer(
+            player = exoPlayer,
+            previousAction = { previousButtonAction },
+            isListening = { voiceCoordinator.isListening },
+            overlay = { voiceOverlayFor(voiceCoordinator.turnState.value) },
+            onStartVoiceTurn = { voiceCoordinator.onTalkTrigger(VoiceTriggerSource.PREVIOUS_BUTTON) },
+            onSubmitVoiceTurn = { voiceCoordinator.submitListening() },
+        )
+        sessionPlayer = forwardingPlayer
+        val session = MediaLibrarySession.Builder(this, forwardingPlayer, LibrarySessionCallback())
             .setId(SESSION_ID)
             .setMediaButtonPreferences(buildCustomButtons(djVoiceEnabled = true))
             .build()
         mediaLibrarySession = session
+
+        serviceScope.launch {
+            settingsRepository.settings.collect { previousButtonAction = it.previousButtonAction }
+        }
+        serviceScope.launch {
+            voiceCoordinator.turnState.collect { sessionPlayer?.refresh() }
+        }
 
         orchestrator.attachPlayer(
             player = exoPlayer,
@@ -104,12 +139,20 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         }
     }
 
+    private fun voiceOverlayFor(state: VoiceTurnState): VoiceOverlay? = when (state) {
+        VoiceTurnState.Idle -> null
+        VoiceTurnState.Listening -> VoiceOverlay("🎙 Listening…", "Speak now • press ⏮ again to send")
+        VoiceTurnState.Thinking -> VoiceOverlay("💭 Thinking…", "AI DJ")
+        is VoiceTurnState.Speaking -> VoiceOverlay("🎙 AI DJ", state.text.ifBlank { "…" }.take(90))
+    }
+
     private fun buildCustomButtons(djVoiceEnabled: Boolean): List<CommandButton> = listOf(
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setDisplayName("Talk to DJ")
             .setCustomIconResId(R.drawable.ic_dj_mic)
             .setSessionCommand(SessionCommand(ACTION_TALK_TO_DJ, Bundle.EMPTY))
-            .setSlots(CommandButton.SLOT_OVERFLOW, CommandButton.SLOT_FORWARD_SECONDARY)
+            // Primary car slot next to ⏭ so it's one glance-free tap away
+            .setSlots(CommandButton.SLOT_FORWARD_SECONDARY, CommandButton.SLOT_OVERFLOW)
             .build(),
         CommandButton.Builder(CommandButton.ICON_UNDEFINED)
             .setDisplayName("Jamming / Love")
@@ -137,6 +180,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
     override fun onDestroy() {
         player?.let { orchestrator.detachPlayer(it) }
         mediaLibrarySession?.release()
+        sessionPlayer = null
         mediaLibrarySession = null
         player?.release()
         player = null
@@ -157,7 +201,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                 .add(SessionCommand(ACTION_PIVOT_VIBE, Bundle.EMPTY))
                 .add(SessionCommand(ACTION_TOGGLE_DJ_VOICE, Bundle.EMPTY))
                 .build()
-            return MediaSession.ConnectionResult.AcceptedResultBuilder(session)
+            return MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
                 .setAvailableSessionCommands(sessionCommands)
                 .setMediaButtonPreferences(
                     buildCustomButtons(orchestrator.liveState.value.djVoiceEnabled),
@@ -181,7 +225,17 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                         .build(),
                 )
                 .build()
-            return Futures.immediateFuture(LibraryResult.ofItem(rootItem, params))
+            // Advertise in-app search so Android Auto shows its search / voice-search affordance.
+            val rootExtras = Bundle().apply {
+                putBoolean(EXTRA_SEARCH_SUPPORTED, true)
+            }
+            val rootParams = LibraryParams.Builder()
+                .setOffline(params?.isOffline ?: false)
+                .setRecent(params?.isRecent ?: false)
+                .setSuggested(params?.isSuggested ?: false)
+                .setExtras(rootExtras)
+                .build()
+            return Futures.immediateFuture(LibraryResult.ofItem(rootItem, rootParams))
         }
 
         override fun onGetChildren(
@@ -238,7 +292,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
                 val first = mediaItems.firstOrNull()
                 val searchQuery = first?.requestMetadata?.searchQuery
                 if (!searchQuery.isNullOrBlank()) {
-                    // Google Assistant "Hey Google, play [vibe] on AI DJ"
+                    // Search query from Android Auto's in-app search (keyboard or the car's search mic)
                     orchestrator.steerWithText(searchQuery)
                     return@future MediaSession.MediaItemsWithStartPosition(
                         emptyList(),
@@ -295,7 +349,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             params: LibraryParams?,
         ): ListenableFuture<LibraryResult<Void>> =
             serviceScope.future {
-                // Expose 1 synthetic AI DJ steering item + matching YTM tracks so Assistant works naturally
+                // Expose 1 synthetic AI DJ steering item + matching YTM tracks for Android Auto search
                 val tracks = runCatching { ytmClient.searchSongs(query, limit = 8) }
                     .getOrDefault(emptyList())
                 session.notifySearchResultChanged(browser, query, tracks.size + 1, params)
@@ -336,7 +390,7 @@ class AiDjMediaLibraryService : MediaLibraryService() {
             args: Bundle,
         ): ListenableFuture<SessionResult> {
             when (customCommand.customAction) {
-                ACTION_TALK_TO_DJ -> orchestrator.handleTalkToDjButton()
+                ACTION_TALK_TO_DJ -> voiceCoordinator.onTalkTrigger(VoiceTriggerSource.CAR_BUTTON)
                 ACTION_LOVE_TRACK -> orchestrator.loveCurrentTrack()
                 ACTION_PIVOT_VIBE -> orchestrator.triggerManualPivot()
                 ACTION_TOGGLE_DJ_VOICE -> orchestrator.toggleDjVoice()
@@ -519,6 +573,8 @@ class AiDjMediaLibraryService : MediaLibraryService() {
         const val PREFIX_YTM_PLAYLIST = "ytm_playlist:"
         const val PREFIX_VOICE_STEER = "voice_steer:"
         const val ID_LIKED_SONGS_RADIO = "ytm_liked_radio"
+
+        const val EXTRA_SEARCH_SUPPORTED = "android.media.browse.SEARCH_SUPPORTED"
 
         const val ACTION_TALK_TO_DJ = "com.aidj.ytm.action.TALK_TO_DJ"
         const val ACTION_LOVE_TRACK = "com.aidj.ytm.action.LOVE_TRACK"

@@ -15,6 +15,7 @@ android {
     defaultConfig {
         minSdk = 26
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        consumerProguardFiles("consumer-rules.pro")
     }
 
     compileOptions {
@@ -40,6 +41,13 @@ dependencies {
     api(libs.media3.common)
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.okhttp)
+    implementation(libs.androidx.core.ktx)
+
+    // Offline "Hey DJ" wake word + instant commands
+    implementation(libs.vosk.android)
+    implementation(libs.jna) {
+        artifact { type = "aar" }
+    }
 
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)

@@ -1,6 +1,8 @@
 package com.aidj.ytm
 
 import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -29,6 +31,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DirectionsCar
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.GraphicEq
@@ -76,6 +79,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil3.compose.AsyncImage
@@ -88,21 +92,58 @@ import com.aidj.ytm.core.model.DjTalkFrequency
 import com.aidj.ytm.core.model.MicSourcePreference
 import com.aidj.ytm.core.model.SessionMoodState
 import com.aidj.ytm.playback.AiDjLiveState
+import com.aidj.ytm.playback.voice.DriveModeController
 import com.aidj.ytm.ui.CompanionAuxState
 import com.aidj.ytm.ui.MainViewModel
 import com.aidj.ytm.ui.auth.YtmLoginWebViewScreen
+import com.aidj.ytm.ui.drive.DriveTab
+import com.aidj.ytm.ui.drive.HandsFreeVoiceSettingsCard
 import dagger.hilt.android.AndroidEntryPoint
+import javax.inject.Inject
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+
+    @Inject
+    lateinit var driveModeController: DriveModeController
+
+    /** Set by the "Start Drive Mode" launcher shortcut; acted on once the activity is visible. */
+    private var pendingDriveStart = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingDriveStart = intent?.action == ACTION_START_DRIVE
         enableEdgeToEdge()
         setContent {
             MaterialTheme(colorScheme = darkColorScheme()) {
                 AiDjRootScreen()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent.action == ACTION_START_DRIVE) pendingDriveStart = true
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // A microphone foreground service may only be started while we're visible.
+        if (pendingDriveStart) {
+            pendingDriveStart = false
+            val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            if (hasMic) {
+                driveModeController.start()
+                // Hand the screen back to the driver / Android Auto
+                moveTaskToBack(true)
+            }
+        }
+    }
+
+    companion object {
+        const val ACTION_START_DRIVE = "com.aidj.ytm.action.START_DRIVE"
     }
 }
 
@@ -155,18 +196,24 @@ private fun AiDjRootScreen(
                 NavigationBarItem(
                     selected = selectedTab == 0,
                     onClick = { selectedTab = 0 },
-                    icon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
-                    label = { Text("Now Playing") },
+                    icon = { Icon(Icons.Default.DirectionsCar, contentDescription = null) },
+                    label = { Text("Drive") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 1,
                     onClick = { selectedTab = 1 },
-                    icon = { Icon(Icons.Default.Radio, contentDescription = null) },
-                    label = { Text("Stations") },
+                    icon = { Icon(Icons.Default.GraphicEq, contentDescription = null) },
+                    label = { Text("Now Playing") },
                 )
                 NavigationBarItem(
                     selected = selectedTab == 2,
                     onClick = { selectedTab = 2 },
+                    icon = { Icon(Icons.Default.Radio, contentDescription = null) },
+                    label = { Text("Stations") },
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
                     icon = { Icon(Icons.Default.Settings, contentDescription = null) },
                     label = { Text("Setup") },
                 )
@@ -174,16 +221,20 @@ private fun AiDjRootScreen(
         },
     ) { padding ->
         when (selectedTab) {
-            0 -> NowPlayingTab(
+            0 -> DriveTab(
+                modifier = Modifier.padding(padding),
+                viewModel = viewModel,
+            )
+            1 -> NowPlayingTab(
                 modifier = Modifier.padding(padding),
                 live = liveState,
                 viewModel = viewModel,
             )
-            1 -> StationsTab(
+            2 -> StationsTab(
                 modifier = Modifier.padding(padding),
                 savedStations = savedStations,
                 aux = auxState,
-                onStationLaunched = { selectedTab = 0 },
+                onStationLaunched = { selectedTab = 1 },
                 viewModel = viewModel,
             )
             else -> SetupSettingsTab(
@@ -601,6 +652,7 @@ private fun SetupSettingsTab(
     viewModel: MainViewModel,
 ) {
     var apiKeyDraft by remember { mutableStateOf("") }
+    val wakeModel by viewModel.wakeModelState.collectAsStateWithLifecycle()
     var directorModelDraft by remember(settings.geminiDirectorModel) {
         mutableStateOf(settings.geminiDirectorModel)
     }
@@ -690,8 +742,9 @@ private fun SetupSettingsTab(
                 Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("Android Auto & Permissions", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Grant microphone & notification permissions for Talk-to-DJ voice steering. " +
-                            "To show sideloaded apps in Android Auto, open Android Auto Settings → tap Version 10× → Developer Settings → enable Unknown sources.",
+                        "Grant microphone & notification permissions so Drive Mode can hear ⏮ / \"Hey DJ\" requests " +
+                            "with the phone locked. To show sideloaded apps in Android Auto, open Android Auto Settings → " +
+                            "tap Version 10× → Developer Settings → enable Unknown sources.",
                         style = MaterialTheme.typography.bodySmall,
                     )
                     Button(
@@ -709,6 +762,16 @@ private fun SetupSettingsTab(
                     }
                 }
             }
+        }
+
+        // Hands-free voice card
+        item {
+            HandsFreeVoiceSettingsCard(
+                settings = settings,
+                aux = aux,
+                wakeModel = wakeModel,
+                viewModel = viewModel,
+            )
         }
 
         // DJ Persona & Behavior Card

@@ -20,6 +20,8 @@ import com.aidj.ytm.core.datastore.SettingsRepository
 import com.aidj.ytm.core.model.BuiltInCatalog
 import com.aidj.ytm.core.model.DjDirective
 import com.aidj.ytm.core.model.DjDirectorResponse
+import com.aidj.ytm.core.model.DjVoiceAction
+import com.aidj.ytm.core.model.DjVoiceActionResult
 import com.aidj.ytm.core.model.QueueItem
 import com.aidj.ytm.core.model.QuickVibePivot
 import com.aidj.ytm.core.model.SessionMoodState
@@ -31,6 +33,7 @@ import com.aidj.ytm.core.model.TrackOutcome
 import com.aidj.ytm.core.model.VibeProfile
 import com.aidj.ytm.data.gemini.DirectorRequest
 import com.aidj.ytm.data.gemini.GeminiDirectorClient
+import com.aidj.ytm.data.gemini.LiveDjContext
 import com.aidj.ytm.data.ytm.ResolvedTrack
 import com.aidj.ytm.data.ytm.TrackResolver
 import com.aidj.ytm.data.ytm.YouTubeMusicClient
@@ -51,6 +54,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -96,7 +100,6 @@ class AiDjOrchestrator @Inject constructor(
     private val trackResolver: TrackResolver,
     private val geminiDirector: GeminiDirectorClient,
     private val voiceSynthesizer: DjVoiceSynthesizer,
-    private val voiceCaptureManager: VoiceCaptureManager,
     private val djAudioCache: DjAudioCache,
     private val moodTracker: SessionMoodTracker,
     private val scriptScheduler: DjScriptScheduler,
@@ -146,6 +149,13 @@ class AiDjOrchestrator @Inject constructor(
     private var suppressNextTransitionTelemetry: Boolean = false
 
     private var prefetchJob: Job? = null
+
+    // While a voice turn is active the music stays paused; anything that wants to start playback
+    // (new curation, play_song, station start) is deferred until the turn ends.
+    private val voiceHoldCount = AtomicInteger(0)
+
+    @Volatile
+    private var resumeAfterVoiceHold: Boolean = false
 
     init {
         scope.launch {
@@ -201,7 +211,7 @@ class AiDjOrchestrator @Inject constructor(
         }
     }
 
-    fun startStation(preset: StationPreset) {
+    fun startStation(preset: StationPreset, allowDjBreak: Boolean = true) {
         scope.launch {
             activeStationPrompt = preset.seedPrompt
             moodTracker.reset()
@@ -223,6 +233,7 @@ class AiDjOrchestrator @Inject constructor(
                 replaceQueue = true,
                 textSteeringPrompt = null,
                 audioBytes = null,
+                allowDjBreak = allowDjBreak,
             )
         }
     }
@@ -278,7 +289,7 @@ class AiDjOrchestrator @Inject constructor(
         steerWithText(pivot.steeringPrompt, userLabel = pivot.title)
     }
 
-    fun triggerManualPivot() {
+    fun triggerManualPivot(allowDjBreak: Boolean = true) {
         scope.launch {
             val eval = moodTracker.onExplicitPivotRequested()
             persistCooldowns(eval.cooldownArtists)
@@ -291,6 +302,7 @@ class AiDjOrchestrator @Inject constructor(
             curateAndApply(
                 directive = DjDirective.PIVOT_DIRECTION,
                 replaceQueue = true,
+                allowDjBreak = allowDjBreak,
             )
         }
     }
@@ -374,58 +386,242 @@ class AiDjOrchestrator @Inject constructor(
         }
     }
 
-    fun handleTalkToDjButton() {
-        if (voiceCaptureManager.isCapturing) {
-            voiceCaptureManager.requestStopEarly()
-            return
+    // ---------------------------------------------------------------------------------------
+    // Voice turn support (used by VoiceTurnCoordinator)
+    // ---------------------------------------------------------------------------------------
+
+    /** Pauses music for a voice turn. Returns true if music was playing. */
+    suspend fun beginVoiceHold(): Boolean = withContext(Dispatchers.Main) {
+        val player = attachedPlayer
+        val playing = player?.isPlaying == true || player?.playWhenReady == true
+        if (voiceHoldCount.getAndIncrement() == 0) {
+            resumeAfterVoiceHold = playing
+        } else if (playing) {
+            resumeAfterVoiceHold = true
         }
+        player?.pause()
+        playing
+    }
 
-        scope.launch {
-            val wasPlaying = withContext(Dispatchers.Main) {
-                val p = attachedPlayer
-                val playing = p?.isPlaying == true
-                p?.pause()
-                playing
+    /** Ends a voice turn hold and resumes music if it was playing (or a tool asked to start it). */
+    suspend fun endVoiceHold() = withContext(Dispatchers.Main) {
+        if (voiceHoldCount.decrementAndGet() <= 0) {
+            voiceHoldCount.set(0)
+            val player = attachedPlayer
+            if (resumeAfterVoiceHold && player != null && player.mediaItemCount > 0) {
+                player.prepare()
+                player.play()
             }
+            resumeAfterVoiceHold = false
+        }
+    }
 
-            _liveState.update {
-                it.copy(
-                    isListeningForVoice = true,
-                    statusBanner = "Listening to you...",
-                )
-            }
+    val isVoiceHoldActive: Boolean get() = voiceHoldCount.get() > 0
 
-            val settings = settingsRepository.currentSettings()
-            val result = voiceCaptureManager.captureVoicePrompt(settings.micSource)
+    /** Starts playback now, or defers it until the active voice turn ends. Main thread only. */
+    private fun playOrDefer(player: Player) {
+        if (voiceHoldCount.get() > 0) {
+            resumeAfterVoiceHold = true
+        } else {
+            player.play()
+        }
+    }
 
-            _liveState.update { it.copy(isListeningForVoice = false) }
+    fun updateVoiceStatus(isListening: Boolean, isThinking: Boolean, banner: String?) {
+        _liveState.update {
+            it.copy(
+                isListeningForVoice = isListening,
+                isThinking = isThinking,
+                statusBanner = banner ?: it.statusBanner,
+            )
+        }
+    }
 
-            when (result) {
-                is VoiceCaptureResult.Success -> {
-                    appendTranscript("You", "(Voice command • ${result.durationMs / 1000.0}s)")
-                    _liveState.update { it.copy(statusBanner = "Thinking...") }
+    fun recordTranscript(speaker: String, text: String) = appendTranscript(speaker, text)
+
+    /** Snapshot for the Gemini Live system instruction. */
+    suspend fun liveDjContext(): LiveDjContext {
+        val settings = settingsRepository.currentSettings()
+        val state = _liveState.value
+        return LiveDjContext(
+            persona = settings.djPersona,
+            stationTitle = state.stationTitle,
+            vibe = state.activeVibe,
+            nowPlayingTitle = state.nowPlayingTitle?.takeIf { !state.nowPlayingIsDjBreak },
+            nowPlayingArtist = state.nowPlayingArtist,
+            upNext = state.upNext.filter { !it.isDjBreak }.map { "${it.title} - ${it.subtitle}" },
+            recentConversation = state.transcript.takeLast(8).map { it.speaker to it.text },
+        )
+    }
+
+    /** Fallback voice path: let the Director model interpret the raw audio and re-curate (with a DJ break). */
+    suspend fun steerWithVoiceAudio(wavBytes: ByteArray, durationMs: Long) {
+        appendTranscript("You", "(Voice request • ${durationMs / 1000.0}s)")
+        _liveState.update { it.copy(statusBanner = "Thinking...") }
+        curateAndApply(
+            directive = DjDirective.VOICE_STEER,
+            replaceQueue = true,
+            audioBytes = wavBytes,
+        )
+    }
+
+    /** Speaks a short notice through the DJ voice (or just resumes when the DJ voice is muted). */
+    fun speakNotice(message: String, resumePlayback: Boolean) {
+        _liveState.update { it.copy(statusBanner = message) }
+        scope.launch { speakQuickNoticeAndResume(message, resumePlayback) }
+    }
+
+    /**
+     * Executes a voice action from either the offline quick-command parser or a Gemini Live tool call.
+     * Returns immediately with a short, speakable result; long work (curation) continues in the background.
+     *
+     * @param allowDjBreak false when Gemini Live is already talking, to avoid a second spoken DJ break.
+     */
+    suspend fun executeVoiceAction(action: DjVoiceAction, allowDjBreak: Boolean): DjVoiceActionResult {
+        return when (action) {
+            is DjVoiceAction.Steer -> {
+                val request = action.request.trim()
+                if (request.isBlank()) return DjVoiceActionResult(false, "No request given.")
+                appendTranscript("You", request)
+                _liveState.update { it.copy(statusBanner = "Steering DJ: $request") }
+                scope.launch {
                     curateAndApply(
                         directive = DjDirective.VOICE_STEER,
                         replaceQueue = true,
-                        audioBytes = result.wavBytes,
+                        textSteeringPrompt = request,
+                        allowDjBreak = allowDjBreak,
+                        replaceCurrentOverride = action.changeNow,
                     )
                 }
-                is VoiceCaptureResult.EmptySpeech -> {
-                    _liveState.update { it.copy(statusBanner = "Didn't catch anything — resuming music.") }
-                    if (wasPlaying) {
-                        withContext(Dispatchers.Main) { attachedPlayer?.play() }
+                DjVoiceActionResult(true, if (action.changeNow) "Re-tuning the station now." else "Queued up after this song.")
+            }
+            is DjVoiceAction.PlaySong -> {
+                val query = action.query.trim()
+                val track = runCatching { ytmClient.searchSongs(query, limit = 3) }.getOrDefault(emptyList()).firstOrNull()
+                    ?: return DjVoiceActionResult(false, "Couldn't find '$query' on YouTube Music.")
+                appendTranscript("You", "Play $query")
+                playSingleTrackImmediately(track, continueStation = true)
+                DjVoiceActionResult(
+                    true,
+                    "Playing ${track.title} by ${track.artist}.",
+                    mapOf("title" to track.title, "artist" to track.artist),
+                )
+            }
+            DjVoiceAction.Skip -> {
+                val skipped = withContext(Dispatchers.Main) {
+                    val player = attachedPlayer ?: return@withContext false
+                    if (player.hasNextMediaItem()) {
+                        player.seekToNextMediaItem()
+                        true
+                    } else {
+                        false
                     }
                 }
-                is VoiceCaptureResult.PermissionDenied -> {
-                    _liveState.update { it.copy(statusBanner = result.message) }
-                    speakQuickNoticeAndResume(result.message, resumePlayback = wasPlaying)
+                if (!skipped) triggerManualPivot(allowDjBreak)
+                DjVoiceActionResult(true, "Skipped.")
+            }
+            DjVoiceAction.Love -> {
+                loveCurrentTrack()
+                DjVoiceActionResult(true, "Loved it. I'll stay on this vibe.")
+            }
+            DjVoiceAction.Dislike -> {
+                val artist = trackedArtist.ifBlank { _liveState.value.nowPlayingArtist.orEmpty() }
+                if (artist.isNotBlank()) persistCooldowns(setOf(artist))
+                withContext(Dispatchers.Main) {
+                    val player = attachedPlayer
+                    if (player != null && player.hasNextMediaItem()) player.seekToNextMediaItem()
                 }
-                is VoiceCaptureResult.CaptureFailed -> {
-                    _liveState.update { it.copy(statusBanner = result.message) }
-                    speakQuickNoticeAndResume(result.message, resumePlayback = wasPlaying)
+                DjVoiceActionResult(true, "Got it, skipping and steering away from ${artist.ifBlank { "that" }}.")
+            }
+            DjVoiceAction.SwitchDirection -> {
+                triggerManualPivot(allowDjBreak)
+                DjVoiceActionResult(true, "Switching it up.")
+            }
+            DjVoiceAction.Pause -> {
+                withContext(Dispatchers.Main) {
+                    if (voiceHoldCount.get() > 0) resumeAfterVoiceHold = false else attachedPlayer?.pause()
+                }
+                DjVoiceActionResult(true, "Paused.")
+            }
+            DjVoiceAction.Resume -> {
+                val hasQueue = withContext(Dispatchers.Main) {
+                    val player = attachedPlayer ?: return@withContext false
+                    if (player.mediaItemCount == 0) return@withContext false
+                    if (voiceHoldCount.get() > 0) {
+                        resumeAfterVoiceHold = true
+                    } else {
+                        player.prepare()
+                        player.play()
+                    }
+                    true
+                }
+                if (!hasQueue) resumeOrStartDefaultStation()
+                DjVoiceActionResult(true, "Music's back on.")
+            }
+            DjVoiceAction.WhatsPlaying -> {
+                val st = _liveState.value
+                val title = trackedTitle.ifBlank { st.nowPlayingTitle.orEmpty() }
+                val artist = trackedArtist.ifBlank { st.nowPlayingArtist.orEmpty() }
+                if (title.isBlank() || st.nowPlayingIsDjBreak && trackedTitle.isBlank()) {
+                    DjVoiceActionResult(true, "Nothing is playing right now.", mapOf("station" to st.stationTitle))
+                } else {
+                    DjVoiceActionResult(
+                        true,
+                        "This is $title by $artist.",
+                        buildMap {
+                            put("title", title)
+                            put("artist", artist)
+                            put("station", st.stationTitle)
+                            st.activeVibe?.summary?.let { put("vibe", it) }
+                            st.upNext.firstOrNull { !it.isDjBreak }?.let { put("up_next", "${it.title} - ${it.subtitle}") }
+                        },
+                    )
                 }
             }
+            is DjVoiceAction.StartStation -> {
+                val preset = findStationByName(action.name)
+                    ?: StationPreset(
+                        id = "voice_${UUID.randomUUID().toString().take(8)}",
+                        title = action.name.trim().replaceFirstChar { it.uppercase() }.take(40),
+                        subtitle = "Voice station",
+                        seedPrompt = "Build a radio station for: ${action.name.trim()}",
+                    )
+                startStation(preset, allowDjBreak)
+                DjVoiceActionResult(true, "Starting ${preset.title}.")
+            }
+            is DjVoiceAction.SaveStation -> {
+                saveCurrentVibeAsStation(action.name)
+                DjVoiceActionResult(true, "Saved this vibe as a station.")
+            }
+            is DjVoiceAction.SetDjVoice -> {
+                settingsRepository.setDjVoiceEnabled(action.enabled)
+                if (!action.enabled) removePendingDjBreaksFromQueue()
+                _liveState.update { it.copy(djVoiceEnabled = action.enabled) }
+                onCustomButtonsInvalidated?.invoke()
+                DjVoiceActionResult(true, if (action.enabled) "DJ voice on." else "DJ breaks muted. Just say Hey DJ if you need me.")
+            }
+            is DjVoiceAction.SetTalkFrequency -> {
+                settingsRepository.setDjTalkFrequency(action.frequency)
+                DjVoiceActionResult(true, "Talk frequency set to ${action.frequency.name.lowercase()}.")
+            }
+            is DjVoiceAction.Unknown -> DjVoiceActionResult(false, "Unknown action ${action.name}.")
         }
+    }
+
+    private suspend fun findStationByName(name: String): StationPreset? {
+        val needle = name.trim().lowercase()
+        if (needle.isBlank()) return null
+        val saved = runCatching { savedStationDao.getAll() }.getOrDefault(emptyList()).map {
+            StationPreset(id = it.id, title = it.title, subtitle = it.subtitle, seedPrompt = it.seedPrompt, isPersonalSeed = true)
+        }
+        val all = saved + BuiltInCatalog.defaultStations
+        return all.firstOrNull { it.title.lowercase() == needle }
+            ?: all.firstOrNull { it.title.lowercase().contains(needle) || needle.contains(it.title.lowercase()) }
+    }
+
+    /** Real previous-track behaviour for the phone UI, bypassing the car ⏮ → Talk to DJ mapping. */
+    fun seekToPreviousDirect() {
+        mainHandler.post { attachedPlayer?.seekToPrevious() }
     }
 
     fun saveCurrentVibeAsStation(customTitle: String? = null) {
@@ -462,7 +658,7 @@ class AiDjOrchestrator @Inject constructor(
         }
     }
 
-    fun playSingleTrackImmediately(track: Track) {
+    fun playSingleTrackImmediately(track: Track, continueStation: Boolean = false) {
         scope.launch {
             playedVideoIds.add(track.videoId)
             val item = MediaItemMapper.fromTrack(track)
@@ -471,8 +667,12 @@ class AiDjOrchestrator @Inject constructor(
                 suppressNextTransitionTelemetry = true
                 player.setMediaItem(item)
                 player.prepare()
-                player.play()
+                playOrDefer(player)
                 syncPlayerUiState(player)
+            }
+            if (continueStation) {
+                // Keep the radio going after the requested song
+                curateAndApply(directive = DjDirective.CONTINUE_GROOVE, replaceQueue = false, allowDjBreak = false)
             }
         }
     }
@@ -517,6 +717,8 @@ class AiDjOrchestrator @Inject constructor(
         replaceQueue: Boolean,
         textSteeringPrompt: String? = null,
         audioBytes: ByteArray? = null,
+        allowDjBreak: Boolean = true,
+        replaceCurrentOverride: Boolean? = null,
     ) = curationMutex.withLock {
         _liveState.update { it.copy(isThinking = true) }
         try {
@@ -584,7 +786,7 @@ class AiDjOrchestrator @Inject constructor(
                 return@withLock
             }
 
-            val shouldSpeak = scriptScheduler.shouldSpeak(
+            val shouldSpeak = allowDjBreak && scriptScheduler.shouldSpeak(
                 directive = directive,
                 moodState = moodTracker.currentState,
                 djVoiceEnabled = settings.djVoiceEnabled,
@@ -621,8 +823,11 @@ class AiDjOrchestrator @Inject constructor(
                 }
             }
 
-            val shouldReplaceNow = replaceQueue &&
-                (directive != DjDirective.VOICE_STEER || directorResponse?.replaceCurrentTrack != false)
+            val shouldReplaceNow = replaceQueue && when {
+                replaceCurrentOverride != null -> replaceCurrentOverride
+                directive == DjDirective.VOICE_STEER -> directorResponse?.replaceCurrentTrack != false
+                else -> true
+            }
 
             withContext(Dispatchers.Main) {
                 val player = attachedPlayer ?: return@withContext
@@ -630,7 +835,7 @@ class AiDjOrchestrator @Inject constructor(
                     suppressNextTransitionTelemetry = true
                     player.setMediaItems(newMediaItems, /* resetPosition = */ true)
                     player.prepare()
-                    player.play()
+                    playOrDefer(player)
                 } else if (replaceQueue) {
                     // Replace only the unplayed tail after current song
                     val currentIdx = player.currentMediaItemIndex
@@ -640,7 +845,7 @@ class AiDjOrchestrator @Inject constructor(
                     player.addMediaItems(newMediaItems)
                     if (!player.isPlaying) {
                         player.prepare()
-                        player.play()
+                        playOrDefer(player)
                     }
                 } else {
                     player.addMediaItems(newMediaItems)

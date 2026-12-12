@@ -15,6 +15,9 @@ import com.aidj.ytm.core.model.AppSettings
 import com.aidj.ytm.core.model.DjPersonaPreset
 import com.aidj.ytm.core.model.DjTalkFrequency
 import com.aidj.ytm.core.model.MicSourcePreference
+import com.aidj.ytm.core.model.PreviousButtonAction
+import com.aidj.ytm.core.model.VoiceTriggerSource
+import com.aidj.ytm.core.model.WakeWordSensitivity
 import com.aidj.ytm.core.model.QuickVibePivot
 import com.aidj.ytm.core.model.StationPreset
 import com.aidj.ytm.core.model.Track
@@ -24,6 +27,13 @@ import com.aidj.ytm.data.ytm.YouTubeMusicClient
 import com.aidj.ytm.playback.AiDjLiveState
 import com.aidj.ytm.playback.AiDjMediaLibraryService
 import com.aidj.ytm.playback.AiDjOrchestrator
+import com.aidj.ytm.playback.voice.DriveModeController
+import com.aidj.ytm.playback.voice.DriveModeUiState
+import com.aidj.ytm.playback.voice.VoiceTurnCoordinator
+import com.aidj.ytm.playback.voice.VoiceTurnState
+import com.aidj.ytm.playback.voice.WakeListenerStatus
+import com.aidj.ytm.playback.voice.WakeModelState
+import com.aidj.ytm.playback.voice.WakeWordModelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -42,6 +52,7 @@ data class CompanionAuxState(
     val userPlaylists: List<YtmPlaylist> = emptyList(),
     val isSearching: Boolean = false,
     val geminiTestResult: String? = null,
+    val liveTestResult: String? = null,
     val feedbackMessage: String? = null,
 )
 
@@ -54,6 +65,9 @@ class MainViewModel @Inject constructor(
     private val geminiDirector: GeminiDirectorClient,
     private val orchestrator: AiDjOrchestrator,
     private val savedStationDao: SavedStationDao,
+    private val voiceCoordinator: VoiceTurnCoordinator,
+    private val driveModeController: DriveModeController,
+    private val wakeModelManager: WakeWordModelManager,
 ) : ViewModel() {
 
     val hasGeminiKey: StateFlow<Boolean> = credentialsStore.hasGeminiApiKey
@@ -69,6 +83,12 @@ class MainViewModel @Inject constructor(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     val liveState: StateFlow<AiDjLiveState> = orchestrator.liveState
+
+    val driveMode: StateFlow<DriveModeUiState> = driveModeController.state
+    val voiceTurn: StateFlow<VoiceTurnState> = voiceCoordinator.turnState
+    val wakeStatus: StateFlow<WakeListenerStatus> = voiceCoordinator.wakeStatus
+    val wakeModelState: StateFlow<WakeModelState> = wakeModelManager.state
+    val micLevel: StateFlow<Float> = voiceCoordinator.micLevel
 
     private val _auxState = MutableStateFlow(CompanionAuxState())
     val auxState: StateFlow<CompanionAuxState> = _auxState.asStateFlow()
@@ -130,7 +150,59 @@ class MainViewModel @Inject constructor(
 
     fun toggleDjVoice() = orchestrator.toggleDjVoice()
 
-    fun talkToDj() = orchestrator.handleTalkToDjButton()
+    fun talkToDj() = voiceCoordinator.onTalkTrigger(VoiceTriggerSource.PHONE_APP)
+
+    // --- Drive Mode & hands-free voice ---
+
+    fun startDriveMode() = driveModeController.start()
+
+    fun stopDriveMode() = driveModeController.stop()
+
+    fun downloadWakeModel() {
+        viewModelScope.launch {
+            if (!wakeModelManager.ensureModel()) {
+                _auxState.update { it.copy(feedbackMessage = "Wake-word model download failed. Check your connection.") }
+            } else if (driveModeController.isActive) {
+                // Restart Drive Mode listeners so the freshly downloaded model is used
+                voiceCoordinator.onDriveModeStarted()
+            }
+        }
+    }
+
+    fun deleteWakeModel() = wakeModelManager.deleteModel()
+
+    fun setPreviousButtonAction(action: PreviousButtonAction) {
+        viewModelScope.launch { settingsRepository.setPreviousButtonAction(action) }
+    }
+
+    fun setWakeWordEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setWakeWordEnabled(enabled) }
+    }
+
+    fun setWakeWordSensitivity(sensitivity: WakeWordSensitivity) {
+        viewModelScope.launch { settingsRepository.setWakeWordSensitivity(sensitivity) }
+    }
+
+    fun setLiveVoiceEnabled(enabled: Boolean) {
+        viewModelScope.launch { settingsRepository.setLiveVoiceEnabled(enabled) }
+    }
+
+    fun setLiveModel(modelId: String) {
+        val clean = modelId.trim()
+        if (clean.isBlank()) return
+        viewModelScope.launch {
+            settingsRepository.setLiveModel(clean)
+            _auxState.update { it.copy(feedbackMessage = "Live DJ model set to $clean.", liveTestResult = null) }
+        }
+    }
+
+    fun testLiveVoice() {
+        viewModelScope.launch {
+            _auxState.update { it.copy(liveTestResult = "Connecting to Gemini Live…") }
+            val result = runCatching { voiceCoordinator.testLiveVoice() }.getOrElse { "Live test failed: ${it.message}" }
+            _auxState.update { it.copy(liveTestResult = result) }
+        }
+    }
 
     fun steerWithText(prompt: String) = orchestrator.steerWithText(prompt)
 
@@ -143,9 +215,8 @@ class MainViewModel @Inject constructor(
         if (controller.isPlaying) controller.pause() else controller.play()
     }
 
-    fun skipPrevious() {
-        mediaController?.seekToPrevious()
-    }
+    /** Phone UI ⏮ always means "previous" (the car's ⏮ may be mapped to Talk to DJ). */
+    fun skipPrevious() = orchestrator.seekToPreviousDirect()
 
     fun skipNext() {
         mediaController?.seekToNext()
