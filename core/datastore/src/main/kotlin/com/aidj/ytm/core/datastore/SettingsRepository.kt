@@ -97,8 +97,8 @@ class SettingsRepository @Inject constructor(
         dataStore.edit { it[KEY_SYNC_LIKES_TO_YTM] = enabled }
     }
 
-    suspend fun setMicSource(preference: MicSourcePreference) {
-        dataStore.edit { it[KEY_MIC_SOURCE] = preference.name }
+    suspend fun setMicSource(source: MicSourcePreference) {
+        dataStore.edit { it[KEY_MIC_SOURCE] = source.name }
     }
 
     suspend fun setTtsVoiceName(voiceName: String) {

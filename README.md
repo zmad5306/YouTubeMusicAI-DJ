@@ -12,6 +12,7 @@ A standalone native **Android & Android Auto** media application (Kotlin + Jetpa
   - **Steering-wheel ⏮ = Talk to DJ** (configurable: Talk to DJ / Restart track / Previous track). Press again to send.
   - **"Hey DJ"** offline wake word (Vosk, on-device) with instant commands: *skip*, *love this*, *change it up*, *pause*, *what's playing*, *be quiet*.
   - **Conversational Live DJ**: Gemini Live (`gemini-4-live` by default) talks back and controls the music through tool calls, falling back to the classic Director + TTS path if Live is slow.
+- **Voice Playback**: The app is installed as **AI DJ**. With AI DJ selected in Android Auto, say “Hey Google, play blues.” AI DJ handles Android's media search requests without listening to your microphone. Whether Gemini on the phone routes a request to AI DJ depends on Google's supported media providers.
 
 ## Module Structure
 - `:app` — Android entry point, Jetpack Compose UI, Hilt wiring, Android Auto manifest
@@ -21,7 +22,7 @@ A standalone native **Android & Android Auto** media application (Kotlin + Jetpa
 - `:data:ytm` — Swappable `YouTubeMusicClient` interface, `InnerTubeX` adapter, and track grounding resolver
 - `:data:gemini` — Gemini Director structured-output client, Gemini TTS synthesizer, and Gemini Live WebSocket client + DJ voice tools
 - `:engine:dj` — Pure-Kotlin `SessionMoodTracker`, `QueueCoordinator`, `DjScriptScheduler`, and the offline `QuickVoiceCommandParser`
-- `:playback` — Media3 `MediaLibraryService`, lazy `ResolvingDataSource` for YTM streams, Android Auto browse tree, Drive Mode service, wake word engine and `VoiceTurnCoordinator`
+- `:playback` — Media3 `MediaLibraryService`, lazy `ResolvingDataSource` for YTM streams, Android Auto browse and media-session voice search, Drive Mode service, wake word engine and `VoiceTurnCoordinator`
 
 ## Building Locally
 Requires JDK 21 and Android SDK (API 35/36).

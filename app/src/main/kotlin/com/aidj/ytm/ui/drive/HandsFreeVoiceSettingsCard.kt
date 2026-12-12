@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.aidj.ytm.core.model.AppSettings
+import com.aidj.ytm.core.model.MicSourcePreference
 import com.aidj.ytm.core.model.PreviousButtonAction
 import com.aidj.ytm.core.model.WakeWordSensitivity
 import com.aidj.ytm.playback.voice.WakeModelState
@@ -62,6 +63,19 @@ fun HandsFreeVoiceSettingsCard(
                 "Talk to DJ: press ⏮ to talk, press again to send. Works whenever Drive Mode is on.",
                 style = MaterialTheme.typography.bodySmall,
             )
+
+            HorizontalDivider()
+
+            Text("Voice request microphone", style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                MicSourcePreference.entries.forEach { source ->
+                    FilterChip(
+                        selected = settings.micSource == source,
+                        onClick = { viewModel.setMicSource(source) },
+                        label = { Text(source.displayName) },
+                    )
+                }
+            }
 
             HorizontalDivider()
 

@@ -4,6 +4,8 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -70,6 +72,8 @@ data class UpNextEntry(
     val title: String,
     val subtitle: String,
     val isDjBreak: Boolean,
+    val artworkUrl: String? = null,
+    val isExplicit: Boolean = false,
 )
 
 data class AiDjLiveState(
@@ -77,9 +81,11 @@ data class AiDjLiveState(
     val activeVibe: VibeProfile? = null,
     val moodState: SessionMoodState = SessionMoodState.EXPLORING,
     val rollingScore: Double = 0.0,
-    val isListeningForVoice: Boolean = false,
     val isThinking: Boolean = false,
     val isPlaying: Boolean = false,
+    val isPlaybackRequested: Boolean = isPlaying,
+    val isBuffering: Boolean = false,
+    val isListeningForVoice: Boolean = false,
     val nowPlayingTitle: String? = null,
     val nowPlayingArtist: String? = null,
     val nowPlayingArtworkUrl: String? = null,
@@ -116,7 +122,7 @@ class AiDjOrchestrator @Inject constructor(
     private val json = Json { ignoreUnknownKeys = true }
 
     private val djArtworkUri: Uri by lazy {
-        Uri.parse("android.resource://${appContext.packageName}/${R.drawable.ic_dj_artwork}")
+        ArtworkContentProvider.cardUri(appContext, ArtworkContentProvider.CARD_DJ_BREAK)
     }
 
     private val _liveState = MutableStateFlow(AiDjLiveState())
@@ -134,7 +140,10 @@ class AiDjOrchestrator @Inject constructor(
     private var activeStationPrompt: String = BuiltInCatalog.defaultStations.first().seedPrompt
     private val recentSessionOutcomes = mutableListOf<TrackOutcome>()
     private val playedVideoIds = LinkedHashSet<String>()
-    private val retriedVideoIds = mutableSetOf<String>()
+    private val playbackRecovery = PlaybackRecoveryPolicy()
+    private val bufferingWatchdog = StreamBufferingWatchdog()
+    private var watchedBufferingTrack: String? = null
+    private val bufferingTick = Runnable { pollBufferingWatchdog() }
 
     // Telemetry tracking for the currently playing item
     private var trackedVideoId: String? = null
@@ -146,9 +155,11 @@ class AiDjOrchestrator @Inject constructor(
     private var trackedLastPlayStartedMs: Long? = null
     private var trackedSeekBacks: Int = 0
     private var trackedExplicitLike: Boolean = false
+    private var trackedIsLikedInYtm: Boolean = false
     private var suppressNextTransitionTelemetry: Boolean = false
 
     private var prefetchJob: Job? = null
+    private var likeStatusLookupJob: Job? = null
 
     // While a voice turn is active the music stays paused; anything that wants to start playback
     // (new curation, play_song, station start) is deferred until the turn ends.
@@ -175,12 +186,17 @@ class AiDjOrchestrator @Inject constructor(
         onCustomButtonsInvalidated = onButtonsChanged
         onBrowseChildrenChanged = onBrowseChanged
         player.addListener(playerListener)
+        updateBufferingWatchdog(player)
+        if (trackedVideoId == null && player.currentMediaItem != null) {
+            beginTrackingItem(player.currentMediaItem, player.isPlaying)
+        }
         syncPlayerUiState(player)
     }
 
     fun detachPlayer(player: Player) {
         player.removeListener(playerListener)
         if (attachedPlayer === player) {
+            stopBufferingWatchdog()
             attachedPlayer = null
             onCustomButtonsInvalidated = null
             onBrowseChildrenChanged = null
@@ -192,47 +208,49 @@ class AiDjOrchestrator @Inject constructor(
         if (player != null && player.mediaItemCount > 0) {
             mainHandler.post {
                 player.prepare()
-                player.play()
+                playOrDefer(player)
             }
             return
         }
-        scope.launch {
-            val latestSaved = runCatching { savedStationDao.getAll().firstOrNull() }.getOrNull()
-            val preset = latestSaved?.let {
-                StationPreset(
-                    id = it.id,
-                    title = it.title,
-                    subtitle = it.subtitle,
-                    seedPrompt = it.seedPrompt,
-                    isPersonalSeed = true,
-                )
-            } ?: BuiltInCatalog.defaultStations.first()
-            startStation(preset)
+        scope.launch { startStation(preferredStation()) }
+    }
+
+    private suspend fun preferredStation(): StationPreset {
+        val latestSaved = runCatching { savedStationDao.getAll().firstOrNull() }.getOrNull()
+        return latestSaved?.let {
+            StationPreset(
+                id = it.id,
+                title = it.title,
+                subtitle = it.subtitle,
+                seedPrompt = it.seedPrompt,
+                isPersonalSeed = true,
+            )
+        } ?: BuiltInCatalog.defaultStations.first()
+    }
+
+    private suspend fun resetForStation(preset: StationPreset) {
+        activeStationPrompt = preset.seedPrompt
+        moodTracker.reset()
+        scriptScheduler.reset()
+        recentSessionOutcomes.clear()
+        cooldownDao.clearAll()
+        _liveState.update {
+            it.copy(
+                stationTitle = preset.title,
+                moodState = SessionMoodState.EXPLORING,
+                rollingScore = 0.0,
+                statusBanner = "Tuning ${preset.title}...",
+            )
         }
     }
 
     fun startStation(preset: StationPreset, allowDjBreak: Boolean = true) {
         scope.launch {
-            activeStationPrompt = preset.seedPrompt
-            moodTracker.reset()
-            scriptScheduler.reset()
-            recentSessionOutcomes.clear()
-            cooldownDao.clearAll()
-
-            _liveState.update {
-                it.copy(
-                    stationTitle = preset.title,
-                    moodState = SessionMoodState.EXPLORING,
-                    rollingScore = 0.0,
-                    statusBanner = "Tuning ${preset.title}...",
-                )
-            }
-
+            resetForStation(preset)
             curateAndApply(
                 directive = DjDirective.SEED_STATION,
-                replaceQueue = true,
+                queueUpdate = QueueUpdate.START_NOW,
                 textSteeringPrompt = null,
-                audioBytes = null,
                 allowDjBreak = allowDjBreak,
             )
         }
@@ -254,7 +272,7 @@ class AiDjOrchestrator @Inject constructor(
             }
             curateAndApply(
                 directive = DjDirective.SEED_STATION,
-                replaceQueue = true,
+                queueUpdate = QueueUpdate.START_NOW,
             )
         }
     }
@@ -280,7 +298,7 @@ class AiDjOrchestrator @Inject constructor(
             scriptScheduler.reset()
             curateAndApply(
                 directive = DjDirective.SEED_STATION,
-                replaceQueue = true,
+                queueUpdate = QueueUpdate.START_NOW,
             )
         }
     }
@@ -301,7 +319,7 @@ class AiDjOrchestrator @Inject constructor(
             }
             curateAndApply(
                 directive = DjDirective.PIVOT_DIRECTION,
-                replaceQueue = true,
+                queueUpdate = QueueUpdate.START_NOW,
                 allowDjBreak = allowDjBreak,
             )
         }
@@ -309,13 +327,21 @@ class AiDjOrchestrator @Inject constructor(
 
     fun loveCurrentTrack() {
         val videoId = trackedVideoId ?: _liveState.value.nowPlayingVideoId ?: return
+        val alreadyLikedInYtm = trackedIsLikedInYtm
+        likeStatusLookupJob?.cancel()
+        likeStatusLookupJob = null
         trackedExplicitLike = true
         _liveState.update {
             it.copy(
                 isCurrentTrackLoved = true,
-                statusBanner = "Locked in — staying on this vibe!",
+                statusBanner = if (alreadyLikedInYtm) {
+                    "Locked in — staying on this vibe! (Already liked in YouTube Music)"
+                } else {
+                    "Locked in — staying on this vibe!"
+                },
             )
         }
+        onCustomButtonsInvalidated?.invoke()
 
         scope.launch {
             val outcome = TrackOutcome(
@@ -339,10 +365,15 @@ class AiDjOrchestrator @Inject constructor(
             persistOutcome(outcome, eval.rollingScore)
 
             val settings = settingsRepository.currentSettings()
-            if (settings.syncLikesToYtm) {
+            if (settings.syncLikesToYtm && !alreadyLikedInYtm) {
                 val synced = runCatching { ytmClient.setLikeStatus(videoId, liked = true) }
                     .getOrDefault(false)
                 if (synced) {
+                    withContext(Dispatchers.Main) {
+                        if (trackedVideoId == videoId) {
+                            trackedIsLikedInYtm = true
+                        }
+                    }
                     _liveState.update {
                         it.copy(statusBanner = "Loved! Synced Thumbs-Up to YouTube Music & locked vibe.")
                     }
@@ -380,7 +411,7 @@ class AiDjOrchestrator @Inject constructor(
             _liveState.update { it.copy(statusBanner = "Steering DJ: $clean") }
             curateAndApply(
                 directive = DjDirective.VOICE_STEER,
-                replaceQueue = true,
+                queueUpdate = QueueUpdate.START_NOW,
                 textSteeringPrompt = clean,
             )
         }
@@ -460,7 +491,7 @@ class AiDjOrchestrator @Inject constructor(
         _liveState.update { it.copy(statusBanner = "Thinking...") }
         curateAndApply(
             directive = DjDirective.VOICE_STEER,
-            replaceQueue = true,
+            queueUpdate = QueueUpdate.START_NOW,
             audioBytes = wavBytes,
         )
     }
@@ -487,7 +518,7 @@ class AiDjOrchestrator @Inject constructor(
                 scope.launch {
                     curateAndApply(
                         directive = DjDirective.VOICE_STEER,
-                        replaceQueue = true,
+                        queueUpdate = QueueUpdate.START_NOW,
                         textSteeringPrompt = request,
                         allowDjBreak = allowDjBreak,
                         replaceCurrentOverride = action.changeNow,
@@ -624,6 +655,45 @@ class AiDjOrchestrator @Inject constructor(
         mainHandler.post { attachedPlayer?.seekToPrevious() }
     }
 
+    fun playFromSearch(query: String) {
+        Log.d("AiDjMediaControl", "Playback search via activity")
+        if (query.isBlank()) {
+            resumeOrStartDefaultStation()
+            return
+        }
+        scope.launch {
+            val items = resolvePlaybackSearch(query)
+            if (items.isEmpty()) return@launch
+            withContext(Dispatchers.Main) {
+                val player = attachedPlayer ?: return@withContext
+                playbackRecovery.reset()
+                suppressNextTransitionTelemetry = true
+                player.setMediaItems(items, /* resetPosition = */ true)
+                player.prepare()
+                playOrDefer(player)
+            }
+        }
+    }
+
+    // Media3 applies these items and starts playback itself. Resolving a query must not
+    // also replace the player's queue or the session may overwrite it.
+    internal suspend fun resolvePlaybackSearch(query: String): List<MediaItem> =
+        withContext(Dispatchers.IO) {
+            val clean = query.trim().take(240)
+            if (clean.isBlank()) {
+                resetForStation(preferredStation())
+            } else {
+                appendTranscript("You", clean)
+                _liveState.update { it.copy(statusBanner = "Finding music for $clean…") }
+            }
+            curateAndApply(
+                directive = if (clean.isBlank()) DjDirective.SEED_STATION else DjDirective.VOICE_STEER,
+                queueUpdate = QueueUpdate.START_NOW,
+                textSteeringPrompt = clean.takeIf { it.isNotBlank() },
+                applyToPlayer = false,
+            )
+        }
+
     fun saveCurrentVibeAsStation(customTitle: String? = null) {
         scope.launch {
             val vibe = _liveState.value.activeVibe
@@ -661,9 +731,10 @@ class AiDjOrchestrator @Inject constructor(
     fun playSingleTrackImmediately(track: Track, continueStation: Boolean = false) {
         scope.launch {
             playedVideoIds.add(track.videoId)
-            val item = MediaItemMapper.fromTrack(track)
+            val item = MediaItemMapper.fromTrack(track, context = appContext)
             withContext(Dispatchers.Main) {
                 val player = attachedPlayer ?: return@withContext
+                playbackRecovery.reset()
                 suppressNextTransitionTelemetry = true
                 player.setMediaItem(item)
                 player.prepare()
@@ -672,7 +743,11 @@ class AiDjOrchestrator @Inject constructor(
             }
             if (continueStation) {
                 // Keep the radio going after the requested song
-                curateAndApply(directive = DjDirective.CONTINUE_GROOVE, replaceQueue = false, allowDjBreak = false)
+                curateAndApply(
+                    directive = DjDirective.CONTINUE_GROOVE,
+                    queueUpdate = QueueUpdate.APPEND,
+                    allowDjBreak = false,
+                )
             }
         }
     }
@@ -714,12 +789,13 @@ class AiDjOrchestrator @Inject constructor(
 
     private suspend fun curateAndApply(
         directive: DjDirective,
-        replaceQueue: Boolean,
+        queueUpdate: QueueUpdate,
         textSteeringPrompt: String? = null,
         audioBytes: ByteArray? = null,
-        allowDjBreak: Boolean = true,
         replaceCurrentOverride: Boolean? = null,
-    ) = curationMutex.withLock {
+        allowDjBreak: Boolean = true,
+        applyToPlayer: Boolean = true,
+    ): List<MediaItem> = curationMutex.withLock {
         _liveState.update { it.copy(isThinking = true) }
         try {
             val settings = settingsRepository.currentSettings()
@@ -783,10 +859,10 @@ class AiDjOrchestrator @Inject constructor(
                 _liveState.update {
                     it.copy(statusBanner = "Could not resolve playable tracks from YouTube Music right now.")
                 }
-                return@withLock
+                return@withLock emptyList()
             }
 
-            val shouldSpeak = allowDjBreak && scriptScheduler.shouldSpeak(
+            val shouldSpeak = applyToPlayer && allowDjBreak && scriptScheduler.shouldSpeak(
                 directive = directive,
                 moodState = moodTracker.currentState,
                 djVoiceEnabled = settings.djVoiceEnabled,
@@ -801,8 +877,6 @@ class AiDjOrchestrator @Inject constructor(
                     styleDirective = directorResponse?.djDeliveryStyle,
                 )
                 if (clipFile != null) {
-                    scriptScheduler.onDjBreakScheduled()
-                    appendTranscript("AI DJ", djLine)
                     djMediaItem = MediaItemMapper.fromDjBreak(
                         QueueItem.DjBreak(
                             id = "dj_${System.currentTimeMillis()}",
@@ -816,41 +890,67 @@ class AiDjOrchestrator @Inject constructor(
                 }
             }
 
-            val newMediaItems = buildList {
-                djMediaItem?.let { add(it) }
-                resolvedTracks.forEach { resolved ->
-                    add(MediaItemMapper.fromTrack(resolved.track, resolved.reason))
+            val newTracks = resolvedTracks.distinctBy { it.track.videoId }.map { resolved ->
+                MediaItemMapper.fromTrack(resolved.track, resolved.reason, context = appContext)
+            }
+
+            val applied = !applyToPlayer || withContext(Dispatchers.Main) {
+                val player = attachedPlayer ?: return@withContext false
+                val currentIndex = player.currentMediaItemIndex
+                val hasCurrentItem = currentIndex in 0 until player.mediaItemCount
+                if (queueUpdate != QueueUpdate.START_NOW && !hasCurrentItem) return@withContext false
+
+                val update = if (
+                    queueUpdate == QueueUpdate.START_NOW &&
+                    directive == DjDirective.VOICE_STEER &&
+                    (replaceCurrentOverride ?: directorResponse?.replaceCurrentTrack) == false &&
+                    hasCurrentItem &&
+                    player.playbackState != Player.STATE_ENDED &&
+                    player.playerError == null
+                ) {
+                    QueueUpdate.REPLACE_UPCOMING
+                } else {
+                    queueUpdate
                 }
-            }
 
-            val shouldReplaceNow = replaceQueue && when {
-                replaceCurrentOverride != null -> replaceCurrentOverride
-                directive == DjDirective.VOICE_STEER -> directorResponse?.replaceCurrentTrack != false
-                else -> true
-            }
-
-            withContext(Dispatchers.Main) {
-                val player = attachedPlayer ?: return@withContext
-                if (shouldReplaceNow) {
-                    suppressNextTransitionTelemetry = true
-                    player.setMediaItems(newMediaItems, /* resetPosition = */ true)
-                    player.prepare()
-                    playOrDefer(player)
-                } else if (replaceQueue) {
-                    // Replace only the unplayed tail after current song
-                    val currentIdx = player.currentMediaItemIndex
-                    if (currentIdx >= 0 && currentIdx + 1 < player.mediaItemCount) {
-                        player.removeMediaItems(currentIdx + 1, player.mediaItemCount)
+                val tracksToQueue = when (update) {
+                    QueueUpdate.START_NOW -> newTracks
+                    QueueUpdate.REPLACE_UPCOMING ->
+                        newTracks.filterNot { it.mediaId == player.currentMediaItem?.mediaId }
+                    QueueUpdate.APPEND -> {
+                        val upcomingIds = (currentIndex until player.mediaItemCount)
+                            .map { player.getMediaItemAt(it).mediaId }
+                            .toSet()
+                        newTracks.filterNot { it.mediaId in upcomingIds }
                     }
-                    player.addMediaItems(newMediaItems)
-                    if (!player.isPlaying) {
+                }
+                if (tracksToQueue.isEmpty()) return@withContext false
+
+                // An announcement must never be the only item added after deduplication.
+                val announcement = djMediaItem
+                val items = if (announcement != null) listOf(announcement) + tracksToQueue else tracksToQueue
+                if (announcement != null) {
+                    scriptScheduler.onDjBreakScheduled()
+                    appendTranscript("AI DJ", djLine)
+                }
+                when (update) {
+                    QueueUpdate.START_NOW -> {
+                        playbackRecovery.reset()
+                        suppressNextTransitionTelemetry = true
+                        player.setMediaItems(items, /* resetPosition = */ true)
                         player.prepare()
                         playOrDefer(player)
                     }
-                } else {
-                    player.addMediaItems(newMediaItems)
+                    QueueUpdate.REPLACE_UPCOMING ->
+                        player.replaceMediaItems(currentIndex + 1, player.mediaItemCount, items)
+                    QueueUpdate.APPEND -> player.addMediaItems(items)
                 }
                 syncPlayerUiState(player)
+                true
+            }
+            if (!applied) {
+                djMediaItem?.let(MediaItemMapper::djClipPath)?.let { djAudioCache.deleteClip(it) }
+                return@withLock emptyList()
             }
 
             _liveState.update {
@@ -860,6 +960,7 @@ class AiDjOrchestrator @Inject constructor(
                     statusBanner = directorResponse?.vibeProfile?.summary ?: it.statusBanner,
                 )
             }
+            newTracks
         } finally {
             _liveState.update { it.copy(isThinking = false) }
         }
@@ -883,8 +984,23 @@ class AiDjOrchestrator @Inject constructor(
             emptyList()
         }
 
-        // Blend YTM Watch Radio when LOCKED_IN or when Gemini returned fewer than 3 matches
         val combined = fromGemini.toMutableList()
+        if (!textSteeringPrompt.isNullOrBlank()) {
+            // Explicit genre/artist requests should not fall back to a radio queue based
+            // on the previously playing track.
+            if (combined.size < 4) {
+                val matches = runCatching { ytmClient.searchSongs(textSteeringPrompt, limit = 8) }
+                    .getOrDefault(emptyList())
+                val freshMatches = matches.filter { it.videoId !in excludeIds }
+                val searchMatches = freshMatches.ifEmpty {
+                    if (combined.isEmpty()) matches else emptyList()
+                }
+                combined.addAll(searchMatches.map { ResolvedTrack(track = it, reason = "YouTube Music search") })
+            }
+            return combined.distinctBy { it.track.videoId }.take(5)
+        }
+
+        // Blend YTM Watch Radio when Gemini returned too few matches for a general station.
         if (combined.size < 4) {
             val seedVideoId = trackedVideoId
                 ?: taste.likedTracks.firstOrNull()?.videoId
@@ -902,8 +1018,7 @@ class AiDjOrchestrator @Inject constructor(
         }
 
         if (combined.isEmpty()) {
-            val fallbackQuery = textSteeringPrompt?.takeIf { it.isNotBlank() }
-                ?: activeStationPrompt.take(40)
+            val fallbackQuery = activeStationPrompt.take(40)
             val searched = runCatching { ytmClient.searchSongs(fallbackQuery, limit = 6) }
                 .getOrDefault(emptyList())
                 .filter { it.videoId !in excludeIds }
@@ -1033,6 +1148,10 @@ class AiDjOrchestrator @Inject constructor(
             timestampEpochMs = System.currentTimeMillis(),
         )
         resetTrackedSong()
+        if (reason == TrackEndReason.COMPLETED && listenedMs >= MIN_HEALTHY_LISTEN_MS) {
+            playbackRecovery.reset()
+            scriptScheduler.onMusicTrackPlayed()
+        }
 
         // Skip duplicate recording if user already explicitly loved & recorded this track
         if (outcome.explicitLike && reason == TrackEndReason.COMPLETED) return
@@ -1054,24 +1173,15 @@ class AiDjOrchestrator @Inject constructor(
                 persistCooldowns(eval.cooldownArtists)
             }
 
-            when (eval.recommendedDirective) {
-                DjDirective.PIVOT_DIRECTION -> {
-                    _liveState.update {
-                        it.copy(statusBanner = "Sensing skips — heading a new direction!")
-                    }
-                    curateAndApply(
-                        directive = DjDirective.PIVOT_DIRECTION,
-                        replaceQueue = true,
-                    )
-                }
-                DjDirective.DRIFT_NUDGE -> {
-                    // Gently adjust unplayed queue tail without cutting off the current song
-                    curateAndApply(
-                        directive = DjDirective.DRIFT_NUDGE,
-                        replaceQueue = true,
-                    )
-                }
-                else -> Unit
+            if (reason != TrackEndReason.SKIPPED_NEXT) return@launch
+            val directive = eval.recommendedDirective
+            if (directive == DjDirective.PIVOT_DIRECTION || directive == DjDirective.DRIFT_NUDGE) {
+                _liveState.update { it.copy(statusBanner = "Adjusting upcoming tracks...") }
+                curateAndApply(
+                    directive = directive,
+                    queueUpdate = QueueUpdate.REPLACE_UPCOMING,
+                    allowDjBreak = false,
+                )
             }
         }
     }
@@ -1093,16 +1203,40 @@ class AiDjOrchestrator @Inject constructor(
 
         val vid = MediaItemMapper.videoId(item) ?: return
         playedVideoIds.add(vid)
-        scriptScheduler.onMusicTrackPlayed()
-
         trackedVideoId = vid
         trackedTitle = item.mediaMetadata.title?.toString().orEmpty()
         trackedArtist = item.mediaMetadata.artist?.toString().orEmpty()
         trackedDurationMs = item.mediaMetadata.extras?.getLong(MediaItemMapper.EXTRA_DURATION_MS, 0L) ?: 0L
         trackedLastPlayStartedMs = if (isPlaying) System.currentTimeMillis() else null
+        refreshCurrentTrackLikeStatus(vid)
+    }
+
+    private fun refreshCurrentTrackLikeStatus(videoId: String) {
+        likeStatusLookupJob?.cancel()
+        likeStatusLookupJob = scope.launch {
+            val likedInYtm = runCatching { ytmClient.isTrackLiked(videoId) }.getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                if (trackedVideoId != videoId) return@withContext
+                trackedIsLikedInYtm = likedInYtm
+                val isLoved = trackedExplicitLike || trackedIsLikedInYtm
+                val previousLoved = _liveState.value.isCurrentTrackLoved
+                _liveState.update { state ->
+                    if (state.nowPlayingVideoId == videoId && !state.nowPlayingIsDjBreak) {
+                        state.copy(isCurrentTrackLoved = isLoved)
+                    } else {
+                        state
+                    }
+                }
+                if (isLoved != previousLoved) {
+                    onCustomButtonsInvalidated?.invoke()
+                }
+            }
+        }
     }
 
     private fun resetTrackedSong() {
+        likeStatusLookupJob?.cancel()
+        likeStatusLookupJob = null
         trackedVideoId = null
         trackedTitle = ""
         trackedArtist = ""
@@ -1111,6 +1245,7 @@ class AiDjOrchestrator @Inject constructor(
         trackedLastPlayStartedMs = null
         trackedSeekBacks = 0
         trackedExplicitLike = false
+        trackedIsLikedInYtm = false
     }
 
     private fun maybeScheduleQueuePrefetch(player: Player) {
@@ -1129,7 +1264,7 @@ class AiDjOrchestrator @Inject constructor(
                 else -> DjDirective.CONTINUE_GROOVE
             }
             prefetchJob = scope.launch {
-                curateAndApply(directive = directive, replaceQueue = false)
+                curateAndApply(directive = directive, queueUpdate = QueueUpdate.APPEND)
             }
         }
     }
@@ -1147,6 +1282,8 @@ class AiDjOrchestrator @Inject constructor(
                             title = item.mediaMetadata.title?.toString().orEmpty(),
                             subtitle = item.mediaMetadata.artist?.toString().orEmpty(),
                             isDjBreak = MediaItemMapper.isDjBreak(item),
+                            artworkUrl = MediaItemMapper.displayArtworkUriString(item),
+                            isExplicit = MediaItemMapper.isExplicit(item),
                         ),
                     )
                 }
@@ -1155,24 +1292,76 @@ class AiDjOrchestrator @Inject constructor(
 
         val isDjBreak = MediaItemMapper.isDjBreak(current)
         val previousUpNext = _liveState.value.upNext
+        val previousLoved = _liveState.value.isCurrentTrackLoved
+        val isLoved = !isDjBreak && (trackedExplicitLike || trackedIsLikedInYtm)
         _liveState.update {
             it.copy(
                 isPlaying = player.isPlaying,
+                isPlaybackRequested = player.playWhenReady,
+                isBuffering = player.playWhenReady && player.playbackState == Player.STATE_BUFFERING,
                 nowPlayingTitle = current?.mediaMetadata?.title?.toString(),
                 nowPlayingArtist = current?.mediaMetadata?.artist?.toString(),
-                nowPlayingArtworkUrl = current?.mediaMetadata?.artworkUri?.toString(),
+                nowPlayingArtworkUrl = MediaItemMapper.displayArtworkUriString(current),
                 nowPlayingIsDjBreak = isDjBreak,
                 nowPlayingVideoId = MediaItemMapper.videoId(current),
-                isCurrentTrackLoved = trackedExplicitLike,
+                isCurrentTrackLoved = isLoved,
                 upNext = upNextList,
             )
+        }
+        if (isLoved != previousLoved) {
+            onCustomButtonsInvalidated?.invoke()
         }
         if (upNextList != previousUpNext) {
             onBrowseChildrenChanged?.invoke(AiDjMediaLibraryService.TAB_UP_NEXT, upNextList.size)
         }
     }
 
+    private fun bufferingTrackId(player: Player): String? =
+        if (player.playWhenReady && player.playbackState == Player.STATE_BUFFERING &&
+            player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        ) {
+            MediaItemMapper.videoId(player.currentMediaItem)
+        } else {
+            null
+        }
+
+    private fun updateBufferingWatchdog(player: Player) {
+        val videoId = bufferingTrackId(player)
+        if (videoId == watchedBufferingTrack) return
+        stopBufferingWatchdog()
+        if (videoId != null) {
+            watchedBufferingTrack = videoId
+            pollBufferingWatchdog()
+        }
+    }
+
+    private fun stopBufferingWatchdog() {
+        mainHandler.removeCallbacks(bufferingTick)
+        watchedBufferingTrack = null
+        bufferingWatchdog.reset()
+    }
+
+    private fun pollBufferingWatchdog() {
+        val player = attachedPlayer
+        val videoId = watchedBufferingTrack
+        if (player == null || videoId == null || bufferingTrackId(player) != videoId) {
+            stopBufferingWatchdog()
+            return
+        }
+        if (bufferingWatchdog.timedOut(SystemClock.elapsedRealtime(), player.bufferedPosition)) {
+            stopBufferingWatchdog()
+            Log.w(TAG, "Audio stream stalled while buffering")
+            recoverFromPlaybackFailure(player, reason = "stream timed out", tryLowerBitrate = true)
+        } else {
+            mainHandler.postDelayed(bufferingTick, BUFFER_POLL_MS)
+        }
+    }
+
     private val playerListener = object : Player.Listener {
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (attachedPlayer === player) updateBufferingWatchdog(player)
+        }
+
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             val now = System.currentTimeMillis()
             if (isPlaying) {
@@ -1220,6 +1409,9 @@ class AiDjOrchestrator @Inject constructor(
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                stopBufferingWatchdog()
+            }
             if (
                 reason == Player.DISCONTINUITY_REASON_SEEK &&
                 oldPosition.mediaItemIndex == newPosition.mediaItemIndex &&
@@ -1227,6 +1419,10 @@ class AiDjOrchestrator @Inject constructor(
             ) {
                 trackedSeekBacks += 1
             }
+        }
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            attachedPlayer?.let { syncPlayerUiState(it) }
         }
 
         override fun onPlaybackStateChanged(playbackState: Int) {
@@ -1243,39 +1439,73 @@ class AiDjOrchestrator @Inject constructor(
 
         override fun onPlayerError(error: PlaybackException) {
             val player = attachedPlayer ?: return
-            val failedItem = player.currentMediaItem
-            val failedVideoId = MediaItemMapper.videoId(failedItem)
-
-            if (failedVideoId != null && retriedVideoIds.add(failedVideoId)) {
-                // First failure: invalidate possibly-expired stream URL and retry once
-                streamUrlCache.invalidate(failedVideoId)
-                _liveState.update { it.copy(statusBanner = "Refreshing stream URL...") }
-                player.prepare()
-                player.play()
-                return
-            }
-
-            // Second failure (or broken DJ clip): skip cleanly without penalizing mood tracker
-            cleanupFinishedDjClipIfAny()
-            resetTrackedSong()
-            if (player.hasNextMediaItem()) {
-                _liveState.update {
-                    it.copy(statusBanner = "Skipped unavailable track (${error.errorCodeName})")
+            val failedId = player.currentMediaItem?.mediaId
+            Log.w(TAG, "Playback failed: ${error.errorCodeName}")
+            // The error callback arrives immediately before Media3 enters idle.
+            mainHandler.post {
+                if (attachedPlayer !== player || player.playerError !== error ||
+                    player.currentMediaItem?.mediaId != failedId
+                ) {
+                    return@post
                 }
-                suppressNextTransitionTelemetry = true
-                player.seekToNextMediaItem()
-                player.prepare()
-                player.play()
-            } else {
-                _liveState.update {
-                    it.copy(statusBanner = "Track unavailable — fetching fresh tracks...")
-                }
-                maybeScheduleQueuePrefetch(player)
+                recoverFromPlaybackFailure(player, reason = error.errorCodeName)
             }
         }
     }
 
+    private fun recoverFromPlaybackFailure(
+        player: Player,
+        reason: String,
+        tryLowerBitrate: Boolean = false,
+    ) {
+        val videoId = MediaItemMapper.videoId(player.currentMediaItem)
+        val decision = playbackRecovery.onFailure(videoId)
+        if (decision == PlaybackRecoveryPolicy.Decision.RETRY && videoId != null) {
+            if (tryLowerBitrate) {
+                streamUrlCache.preferLowerBitrate(videoId)
+            } else {
+                streamUrlCache.invalidate(videoId)
+            }
+            _liveState.update { state ->
+                state.copy(statusBanner = if (tryLowerBitrate) "Trying a lighter audio stream…" else "Reconnecting to the current track…")
+            }
+            if (tryLowerBitrate) {
+                // Discard the stalled request and reopen the same song from its current position.
+                val position = player.currentPosition
+                player.stop()
+                player.seekTo(position)
+            }
+            player.prepare()
+            return
+        }
+
+        cleanupFinishedDjClipIfAny()
+        resetTrackedSong()
+        val currentIndex = player.currentMediaItemIndex
+        val nextSongIndex = (currentIndex + 1 until player.mediaItemCount).firstOrNull { index ->
+            MediaItemMapper.videoId(player.getMediaItemAt(index)) != null
+        }
+        if (decision == PlaybackRecoveryPolicy.Decision.SKIP && currentIndex >= 0 && nextSongIndex != null) {
+            _liveState.update { it.copy(statusBanner = "Skipped an unavailable track ($reason).") }
+            // Drop the failed item and any DJ clips before the next song. Recovery should go to music.
+            suppressNextTransitionTelemetry = true
+            player.removeMediaItems(currentIndex, nextSongIndex)
+            player.prepare()
+        } else {
+            prefetchJob?.cancel()
+            player.pause()
+            player.clearMediaItems()
+            _liveState.update { it.copy(statusBanner = "Playback stopped after a stream error. Pick a station to try again.") }
+        }
+        syncPlayerUiState(player)
+    }
+
+    private enum class QueueUpdate { START_NOW, REPLACE_UPCOMING, APPEND }
+
     private companion object {
+        const val TAG = "AiDjPlayback"
+        const val BUFFER_POLL_MS = 1_000L
+        const val MIN_HEALTHY_LISTEN_MS = 15_000L
         const val SEEK_BACK_THRESHOLD_MS = 15_000L
         const val TASTE_CACHE_TTL_MS = 30 * 60 * 1_000L
         const val COOLDOWN_TTL_MS = 4 * 60 * 60 * 1_000L

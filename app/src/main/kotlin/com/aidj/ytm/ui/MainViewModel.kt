@@ -36,6 +36,7 @@ import com.aidj.ytm.playback.voice.WakeModelState
 import com.aidj.ytm.playback.voice.WakeWordModelManager
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -43,8 +44,17 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.guava.await
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+data class PlaybackProgress(
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+) {
+    val fraction: Float
+        get() = if (durationMs > 0L) (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f) else 0f
+}
 
 data class CompanionAuxState(
     val isServiceConnected: Boolean = false,
@@ -64,7 +74,7 @@ class MainViewModel @Inject constructor(
     private val ytmClient: YouTubeMusicClient,
     private val geminiDirector: GeminiDirectorClient,
     private val orchestrator: AiDjOrchestrator,
-    private val savedStationDao: SavedStationDao,
+    savedStationDao: SavedStationDao,
     private val voiceCoordinator: VoiceTurnCoordinator,
     private val driveModeController: DriveModeController,
     private val wakeModelManager: WakeWordModelManager,
@@ -93,11 +103,30 @@ class MainViewModel @Inject constructor(
     private val _auxState = MutableStateFlow(CompanionAuxState())
     val auxState: StateFlow<CompanionAuxState> = _auxState.asStateFlow()
 
+    private val _playbackProgress = MutableStateFlow(PlaybackProgress())
+    val playbackProgress: StateFlow<PlaybackProgress> = _playbackProgress.asStateFlow()
+
     private var mediaController: MediaController? = null
+    private var pendingPlaybackSearch: String? = null
 
     init {
         connectToPlaybackService()
+        startProgressPolling()
         refreshUserPlaylists()
+    }
+
+    private fun startProgressPolling() {
+        viewModelScope.launch {
+            while (isActive) {
+                val c = mediaController
+                if (c != null) {
+                    val duration = c.duration.takeIf { it > 0L } ?: 0L
+                    val position = c.currentPosition.coerceAtLeast(0L)
+                    _playbackProgress.value = PlaybackProgress(positionMs = position, durationMs = duration)
+                }
+                delay(500L)
+            }
+        }
     }
 
     private fun connectToPlaybackService() {
@@ -111,6 +140,8 @@ class MainViewModel @Inject constructor(
             }.onSuccess { controller ->
                 mediaController = controller
                 _auxState.update { it.copy(isServiceConnected = true) }
+                pendingPlaybackSearch?.let(orchestrator::playFromSearch)
+                pendingPlaybackSearch = null
             }.onFailure { err ->
                 _auxState.update {
                     it.copy(feedbackMessage = "Playback service error: ${err.message}")
@@ -171,6 +202,10 @@ class MainViewModel @Inject constructor(
 
     fun deleteWakeModel() = wakeModelManager.deleteModel()
 
+    fun setMicSource(source: MicSourcePreference) {
+        viewModelScope.launch { settingsRepository.setMicSource(source) }
+    }
+
     fun setPreviousButtonAction(action: PreviousButtonAction) {
         viewModelScope.launch { settingsRepository.setPreviousButtonAction(action) }
     }
@@ -206,13 +241,21 @@ class MainViewModel @Inject constructor(
 
     fun steerWithText(prompt: String) = orchestrator.steerWithText(prompt)
 
+    fun playFromSearch(query: String) {
+        if (mediaController == null) {
+            pendingPlaybackSearch = query
+        } else {
+            orchestrator.playFromSearch(query)
+        }
+    }
+
     fun saveCurrentVibeAsStation() = orchestrator.saveCurrentVibeAsStation()
 
     fun playTrack(track: Track) = orchestrator.playSingleTrackImmediately(track)
 
     fun togglePlayPause() {
         val controller = mediaController ?: return
-        if (controller.isPlaying) controller.pause() else controller.play()
+        if (controller.playWhenReady) controller.pause() else controller.play()
     }
 
     /** Phone UI ⏮ always means "previous" (the car's ⏮ may be mapped to Talk to DJ). */
@@ -220,6 +263,13 @@ class MainViewModel @Inject constructor(
 
     fun skipNext() {
         mediaController?.seekToNext()
+    }
+
+    fun seekTo(positionMs: Long) {
+        val controller = mediaController ?: return
+        val clamped = positionMs.coerceAtLeast(0L)
+        controller.seekTo(clamped)
+        _playbackProgress.update { it.copy(positionMs = clamped) }
     }
 
     // --- YTM & Gemini Account / Settings ---
@@ -319,10 +369,6 @@ class MainViewModel @Inject constructor(
         viewModelScope.launch { settingsRepository.setSyncLikesToYtm(enabled) }
     }
 
-    fun setMicSource(preference: MicSourcePreference) {
-        viewModelScope.launch { settingsRepository.setMicSource(preference) }
-    }
-
     fun updateModels(directorModel: String, ttsModel: String) {
         viewModelScope.launch {
             settingsRepository.setDirectorModel(directorModel)
@@ -334,6 +380,5 @@ class MainViewModel @Inject constructor(
     override fun onCleared() {
         mediaController?.release()
         mediaController = null
-        super.onCleared()
     }
 }
